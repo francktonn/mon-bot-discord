@@ -21,6 +21,12 @@ Annonce du Cinédimanche (jour et heure au choix, heure de Paris ; dimanche 12h 
     /cine effacer                -> efface le film prévu
     /cine annoncer               -> envoie l'annonce tout de suite (test)
 
+Boîte à idées de streams (anonyme) :
+    /idees salon                 -> salon où écrire les idées + forum où les publier
+                                    (sans rien : désactive la boîte à idées)
+Chaque message écrit dans le salon est supprimé, puis republié par le bot dans
+le forum (un post par idée) avec les réactions ✅ et ❌.
+
 Les données sont stockées dans une base PostgreSQL externe (Neon, Supabase, ou
 tout autre Postgres compatible), configurée via la variable d'environnement
 DATABASE_URL. Contrairement à un fichier SQLite local, cette base survit aux
@@ -165,6 +171,16 @@ def init_db():
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_day INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_hour INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_minute INTEGER")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS idea_config (
+                guild_id BIGINT PRIMARY KEY,
+                channel_id BIGINT NOT NULL,
+                forum_id BIGINT NOT NULL,
+                since_id BIGINT NOT NULL
+            )
+            """
+        )
 
 
 def is_known_member(guild_id: int, member_id: int) -> bool:
@@ -366,6 +382,45 @@ def get_due_cine(guild_ids: list[int]) -> list[dict]:
         return [dict(r) for r in cur.fetchall()]
 
 
+# Configuration de la boîte à idées, gardée en mémoire {guild_id: {...}} pour ne
+# pas interroger la base à chaque message écrit sur le serveur.
+IDEA_CONFIGS: dict[int, dict] = {}
+
+
+def load_idea_configs():
+    with get_db() as db, db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM idea_config")
+        rows = cur.fetchall()
+    IDEA_CONFIGS.clear()
+    for row in rows:
+        IDEA_CONFIGS[row["guild_id"]] = dict(row)
+
+
+def set_idea_config(guild_id: int, channel_id: int, forum_id: int, since_id: int):
+    """`since_id` : ID du message d'explication du bot. Au redémarrage, seuls les
+    messages plus récents sont traités (l'ancien historique n'est jamais touché)."""
+    with get_db() as db, db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO idea_config (guild_id, channel_id, forum_id, since_id) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (guild_id) DO UPDATE SET
+                channel_id = EXCLUDED.channel_id,
+                forum_id = EXCLUDED.forum_id,
+                since_id = EXCLUDED.since_id
+            """,
+            (guild_id, channel_id, forum_id, since_id),
+        )
+    IDEA_CONFIGS[guild_id] = {
+        "guild_id": guild_id, "channel_id": channel_id, "forum_id": forum_id, "since_id": since_id,
+    }
+
+
+def delete_idea_config(guild_id: int):
+    with get_db() as db, db.cursor() as cur:
+        cur.execute("DELETE FROM idea_config WHERE guild_id = %s", (guild_id,))
+    IDEA_CONFIGS.pop(guild_id, None)
+
+
 # ---------------------------------------------------------------------------
 # Bot
 # ---------------------------------------------------------------------------
@@ -376,6 +431,10 @@ intents = discord.Intents.default()
 # Server Members Intent), sinon on_member_join ne se déclenche jamais,
 # silencieusement.
 intents.members = True
+# Intent privilégié nécessaire pour lire le texte des idées (boîte à idées).
+# À activer AUSSI sur le portail développeur (onglet Bot → Message Content
+# Intent), sinon le bot refuse de démarrer (PrivilegedIntentsRequired).
+intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Messages de bienvenue avec bouton actif : {message_id: {"guild_id": int, "channel_id": int,
@@ -571,6 +630,13 @@ async def on_member_remove(member: discord.Member):
 
 @bot.event
 async def on_message(message: discord.Message):
+    # Boîte à idées : les messages du salon dédié sont anonymisés et republiés.
+    if message.guild is not None and not message.author.bot:
+        idea_config = IDEA_CONFIGS.get(message.guild.id)
+        if idea_config and message.channel.id == idea_config["channel_id"]:
+            await handle_idea(message, idea_config["forum_id"])
+            return
+
     # Filet de sécurité pour les arrivées que Discord ne signale jamais à
     # notre bot (bug connu avec les comptes liés à une intégration comme
     # Twitch : https://github.com/Rapptz/discord.py/discussions/10366).
@@ -1138,6 +1204,174 @@ async def cine_annoncer(interaction: discord.Interaction):
 bot.tree.add_command(cine_group)
 
 
+# ---------------------------------------------------------------------------
+# Boîte à idées de streams (anonyme)
+# ---------------------------------------------------------------------------
+# Rien sur l'auteur n'est enregistré en base ni écrit dans les logs.
+
+async def _tell_author(author: discord.abc.User, texte: str):
+    """Message privé à l'auteur ; ignoré s'il a fermé ses MP."""
+    try:
+        await author.send(texte[:2000], allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
+def idea_title(texte: str) -> str:
+    """Titre du post : la première ligne de l'idée (100 caractères max sur Discord)."""
+    lignes = texte.strip().splitlines()
+    titre = " ".join(lignes[0].split()) if lignes else ""
+    if len(titre) > 90:
+        titre = titre[:89].rstrip() + "…"
+    return titre or "Idée de stream"
+
+
+async def handle_idea(message: discord.Message, forum_id: int):
+    """Supprime le message puis publie l'idée dans le forum."""
+    # Les messages système (épinglage, etc.) ne sont pas des idées.
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return
+
+    texte = message.content.strip()
+    titre = idea_title(message.clean_content)
+
+    # On supprime D'ABORD : si c'est impossible, on ne publie pas, sinon le
+    # message resterait visible à côté du post et l'anonymat serait perdu.
+    try:
+        await message.delete()
+    except discord.NotFound:
+        return  # déjà supprimé (modération, ou déjà traité)
+    except discord.Forbidden:
+        print(f"[idees] Permission « Gérer les messages » manquante sur {message.guild.name}.")
+        return
+
+    if not texte:
+        await _tell_author(
+            message.author,
+            "Ton message a été retiré de la boîte à idées : seul le texte est pris en compte. "
+            "Réécris ton idée en quelques mots 🙂",
+        )
+        return
+
+    echec = (
+        "⚠️ Ton idée n'a pas pu être publiée, préviens un admin. "
+        "Voici ton texte pour ne pas le perdre :\n\n" + texte
+    )
+    forum = message.guild.get_channel(forum_id)
+    if forum is None:
+        print(f"[idees] Forum {forum_id} introuvable sur {message.guild.name}.")
+        await _tell_author(message.author, echec)
+        return
+
+    try:
+        post = await forum.create_thread(
+            name=titre,
+            # En embed : accepte les longs messages et ne notifie personne,
+            # même si l'idée contient @everyone ou des mentions.
+            embed=discord.Embed(description=texte[:4096], color=EMBED_COLOR),
+        )
+    except discord.HTTPException as e:
+        print(f"[idees] Publication impossible sur {message.guild.name} : {e!r}")
+        await _tell_author(message.author, echec)
+        return
+
+    try:
+        await post.message.add_reaction("✅")
+        await post.message.add_reaction("❌")
+    except discord.HTTPException as e:
+        print(f"[idees] Réactions impossibles sur {message.guild.name} : {e!r}")
+
+
+async def catch_up_ideas():
+    """Traite les idées écrites pendant que le bot était éteint ou en veille."""
+    for guild_id, cfg in list(IDEA_CONFIGS.items()):
+        channel = bot.get_channel(cfg["channel_id"])
+        if channel is None:
+            continue
+        try:
+            async for message in channel.history(
+                after=discord.Object(id=cfg["since_id"]), limit=None, oldest_first=True
+            ):
+                if not message.author.bot and not message.pinned:
+                    await handle_idea(message, cfg["forum_id"])
+        except discord.HTTPException as e:
+            print(f"[idees] Rattrapage impossible (serveur {guild_id}) : {e!r}")
+
+
+idees_group = app_commands.Group(name="idees", description="Boîte à idées de streams")
+
+
+@idees_group.command(name="salon", description="Configurer la boîte à idées (sans rien : la désactiver)")
+@app_commands.describe(
+    salon="Le salon textuel où écrire les idées (chaque message y sera supprimé)",
+    forum="Le forum où le bot publie les idées",
+)
+async def idees_salon(
+    interaction: discord.Interaction,
+    salon: discord.TextChannel = None,
+    forum: discord.ForumChannel = None,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
+        return
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "Il te faut la permission \"Gérer le serveur\" pour configurer la boîte à idées.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    if salon is None and forum is None:
+        delete_idea_config(interaction.guild_id)
+        await interaction.followup.send("Boîte à idées désactivée.", ephemeral=True)
+        return
+    if salon is None or forum is None:
+        await interaction.followup.send("Précise les deux paramètres : `salon` et `forum`.", ephemeral=True)
+        return
+
+    # On vérifie les permissions maintenant, plutôt que de perdre une idée plus tard.
+    dans_salon = salon.permissions_for(interaction.guild.me)
+    dans_forum = forum.permissions_for(interaction.guild.me)
+    manque = [
+        f"{nom} dans {lieu.mention}"
+        for ok, nom, lieu in (
+            (dans_salon.view_channel, "Voir le salon", salon),
+            (dans_salon.send_messages, "Envoyer des messages", salon),
+            (dans_salon.manage_messages, "Gérer les messages", salon),
+            (dans_salon.read_message_history, "Voir les anciens messages", salon),
+            (dans_forum.view_channel, "Voir le salon", forum),
+            (dans_forum.send_messages, "Créer des posts", forum),
+            (dans_forum.embed_links, "Intégrer des liens", forum),
+            (dans_forum.add_reactions, "Ajouter des réactions", forum),
+            (dans_forum.read_message_history, "Voir les anciens messages", forum),
+        )
+        if not ok
+    ]
+    if manque:
+        await interaction.followup.send("Il me manque des permissions :\n- " + "\n- ".join(manque), ephemeral=True)
+        return
+    if forum.flags.require_tag:
+        await interaction.followup.send(
+            f"{forum.mention} exige un tag sur chaque post : désactive cette option dans les réglages du forum.",
+            ephemeral=True,
+        )
+        return
+
+    annonce = await salon.send(
+        "💡 **Boîte à idées de streams**\n"
+        "Écris ton idée ici, un message par idée (texte uniquement). Ton message est supprimé "
+        f"puis republié anonymement dans {forum.mention}, où tout le monde peut voter ✅ ou ❌."
+    )
+    set_idea_config(interaction.guild_id, salon.id, forum.id, annonce.id)
+    await interaction.followup.send(
+        f"Boîte à idées activée : {salon.mention} → {forum.mention} ✅", ephemeral=True
+    )
+
+
+bot.tree.add_command(idees_group)
+
+
 @bot.event
 async def on_ready():
     init_db()
@@ -1155,6 +1389,13 @@ async def on_ready():
         traceback.print_exc()
     if not cine_announce_loop.is_running():
         cine_announce_loop.start()
+
+    # Boîte à idées : chargement de la configuration puis rattrapage.
+    try:
+        load_idea_configs()
+        asyncio.create_task(catch_up_ideas())
+    except Exception:
+        traceback.print_exc()
 
     # Le serveur factice n'est utile que si l'hébergeur fournit un PORT
     # (c'est le cas de Render en Web Service). En local, on l'ignore.
