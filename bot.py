@@ -213,6 +213,14 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS role_panel "
             "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
         )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS link_networks (id SERIAL PRIMARY KEY, guild_id BIGINT NOT NULL, "
+            "name TEXT NOT NULL, emoji TEXT, url TEXT NOT NULL, description TEXT, UNIQUE (guild_id, name))"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS link_panel "
+            "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
+        )
 
 
 
@@ -2336,6 +2344,228 @@ async def roles_config(interaction: discord.Interaction):
 bot.tree.add_command(roles_group)
 
 
+# ---------------------------------------------------------------------------
+# Réseaux : un panneau avec un menu déroulant. Le membre choisit un réseau et
+# reçoit (lui seul) l'embed avec le lien.
+# ---------------------------------------------------------------------------
+
+LINK_PANEL_TITLE = "Mes réseaux"
+LINK_PANEL_TEXT = "Choisis un réseau dans le menu ci-dessous."
+LINK_PANEL_COLOR = 0x9B5CF6
+
+
+def get_links(guild_id: int) -> list[dict]:
+    return db_rows("SELECT * FROM link_networks WHERE guild_id = %s ORDER BY id", (guild_id,))
+
+
+def get_link_panel(guild_id: int) -> dict:
+    rows = db_rows("SELECT * FROM link_panel WHERE guild_id = %s", (guild_id,))
+    return rows[0] if rows else {}
+
+
+def save_link_panel(guild_id: int, **fields):
+    columns = [c for c in ("channel_id", "message_id", "title", "body") if c in fields]
+    db_rows(
+        f"INSERT INTO link_panel (guild_id, {', '.join(columns)}) VALUES (%s{', %s' * len(columns)}) "
+        f"ON CONFLICT (guild_id) DO UPDATE SET {', '.join(f'{c} = EXCLUDED.{c}' for c in columns)}",
+        (guild_id, *[fields[c] for c in columns]),
+    )
+
+
+def link_panel_embed(panel: dict) -> discord.Embed:
+    return discord.Embed(
+        title=panel.get("title") or LINK_PANEL_TITLE,
+        description=panel.get("body") or LINK_PANEL_TEXT,
+        color=LINK_PANEL_COLOR,
+    )
+
+
+def link_message(link: dict) -> tuple[discord.Embed, discord.ui.View]:
+    """L'embed d'un réseau et son bouton de redirection."""
+    title = f"{link['emoji']} {link['name']}" if link["emoji"] else link["name"]
+    # Un emoji du serveur s'affiche dans la description, pas dans un titre.
+    if link["emoji"] and link["emoji"].startswith("<"):
+        title = link["name"]
+    embed = discord.Embed(
+        title=title,
+        url=link["url"],
+        description=link["description"] or link["url"],
+        color=LINK_PANEL_COLOR,
+    )
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label=link["name"][:80], url=link["url"], emoji=link["emoji"]))
+    return embed, view
+
+
+class LinkPanelView(discord.ui.View):
+    """Menu persistant des réseaux (fonctionne encore après un redémarrage)."""
+
+    def __init__(self, links: list | None = None):
+        super().__init__(timeout=None)
+        self.pick.options = [
+            discord.SelectOption(label=x["name"], value=str(x["id"]), emoji=x["emoji"]) for x in (links or [])
+        ] or [discord.SelectOption(label="Aucun réseau", value="0")]
+
+    @discord.ui.select(custom_id="link_panel_select", placeholder="Choisis un réseau")
+    async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        link_id = int(select.values[0])
+        links = get_links(interaction.guild_id)
+        # Remet le menu à zéro, sinon on ne peut pas rechoisir le même réseau.
+        try:
+            await interaction.message.edit(view=LinkPanelView(links))
+        except discord.HTTPException:
+            pass
+        link = next((x for x in links if x["id"] == link_id), None)
+        if link is None:
+            await interaction.followup.send("Ce réseau n'est plus disponible.", ephemeral=True)
+            return
+        embed, view = link_message(link)
+        try:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        except discord.HTTPException:
+            traceback.print_exc()
+            await interaction.followup.send(link["url"], ephemeral=True)
+
+
+async def refresh_link_panel(guild: discord.Guild) -> bool:
+    panel = get_link_panel(guild.id)
+    channel = guild.get_channel(panel.get("channel_id") or 0)
+    if channel is None or not panel.get("message_id"):
+        return False
+    try:
+        await channel.get_partial_message(panel["message_id"]).edit(
+            embed=link_panel_embed(panel), view=LinkPanelView(get_links(guild.id))
+        )
+    except discord.HTTPException:
+        return False
+    return True
+
+
+async def link_add(interaction: discord.Interaction, name: str, emoji_text: str, url: str, description: str):
+    await interaction.response.defer(ephemeral=True)
+    if not name or not url:
+        return await roles_reply(interaction, "Il faut un nom et un lien.")
+    if "://" not in url:
+        url = "https://" + url
+    if not re.fullmatch(r"https?://[^\s/]+\.[^\s]+", url) or len(url) > 512:
+        return await roles_reply(interaction, "Ce lien n'est pas valide (exemple : https://twitch.tv/moi).")
+    icon = None
+    if emoji_text:
+        icon = parse_role_emoji(interaction.guild, emoji_text)
+        if icon is None:
+            return await roles_reply(interaction, "Emoji non reconnu (emoji classique ou emoji de ce serveur).")
+    links = get_links(interaction.guild_id)
+    exists = name in {x["name"] for x in links}
+    if not exists and len(links) >= 25:
+        return await roles_reply(interaction, "Maximum 25 réseaux.")
+    db_rows(
+        "INSERT INTO link_networks (guild_id, name, emoji, url, description) VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (guild_id, name) DO UPDATE SET emoji = EXCLUDED.emoji, url = EXCLUDED.url, "
+        "description = EXCLUDED.description",
+        (interaction.guild_id, name, icon, url, description or None),
+    )
+    updated = await refresh_link_panel(interaction.guild)
+    verb = "mis à jour" if exists else "ajouté"
+    await roles_reply(interaction, f"✅ Réseau **{name}** {verb}." + ("" if updated else " (publie le panneau pour le voir)"))
+
+
+async def link_remove(interaction: discord.Interaction, link_id: str):
+    await interaction.response.defer(ephemeral=True)
+    db_rows("DELETE FROM link_networks WHERE guild_id = %s AND id = %s", (interaction.guild_id, int(link_id)))
+    await refresh_link_panel(interaction.guild)
+    await roles_reply(interaction, "Réseau retiré ✅")
+
+
+async def link_publish(interaction: discord.Interaction, channel: discord.TextChannel):
+    await interaction.response.defer(ephemeral=True)
+    links = get_links(interaction.guild_id)
+    if not links:
+        return await roles_reply(interaction, "Ajoute d'abord au moins un réseau.")
+    panel = get_link_panel(interaction.guild_id)
+    try:
+        message = await channel.send(embed=link_panel_embed(panel), view=LinkPanelView(links))
+    except discord.HTTPException:
+        return await roles_reply(interaction, f"Je ne peux pas écrire dans {channel.mention} (messages et liens intégrés).")
+    old = interaction.guild.get_channel(panel.get("channel_id") or 0)
+    save_link_panel(interaction.guild_id, channel_id=channel.id, message_id=message.id)
+    if old and panel.get("message_id"):
+        try:
+            await old.get_partial_message(panel["message_id"]).delete()
+        except discord.HTTPException:
+            pass
+    await roles_reply(interaction, f"Panneau publié dans {channel.mention} ✅")
+
+
+async def link_text(interaction: discord.Interaction, title: str, body: str):
+    await interaction.response.defer(ephemeral=True)
+    save_link_panel(interaction.guild_id, title=title, body=body)
+    updated = await refresh_link_panel(interaction.guild)
+    await roles_reply(interaction, "Texte mis à jour ✅" + ("" if updated else " (publie le panneau pour le voir)"))
+
+
+links_group = app_commands.Group(name="lien", description="Menu des réseaux")
+
+
+@links_group.command(name="config", description="Configurer le menu des réseaux pas à pas")
+async def link_config(interaction: discord.Interaction):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("Il te faut la permission « Gérer le serveur ».", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    links = get_links(interaction.guild_id)
+    panel = get_link_panel(interaction.guild_id)
+
+    async def chosen(i: discord.Interaction, option: str):
+        if option == "ajouter":
+            fields = [
+                discord.ui.TextInput(label="Nom du réseau (ex : Twitch)", max_length=80),
+                discord.ui.TextInput(label="Emoji (ex : 🎮 ou :nom:)", required=False, max_length=80),
+                discord.ui.TextInput(label="Lien de redirection", placeholder="https://...", max_length=512),
+                discord.ui.TextInput(label="Texte de l'embed (facultatif)", required=False,
+                                     style=discord.TextStyle.paragraph, max_length=1000),
+            ]
+            await i.response.send_modal(WizardModal("Ajouter un réseau", fields, link_add))
+        elif option == "texte":
+            fields = [
+                discord.ui.TextInput(label="Titre", max_length=256,
+                                     default=panel.get("title") or LINK_PANEL_TITLE),
+                discord.ui.TextInput(label="Texte", style=discord.TextStyle.paragraph, max_length=2000,
+                                     default=panel.get("body") or LINK_PANEL_TEXT),
+            ]
+            await i.response.send_modal(WizardModal("Texte du panneau", fields, link_text))
+        elif option == "publier":
+            view = WizardView()
+
+            async def publish(i2, channel):
+                await finish(i2, view, link_publish, channel)
+            add_channel_select(view, "Salon du panneau", publish)
+            await show_step(i, "Dans quel salon publier le panneau ?", view)
+        elif not links:
+            await show_step(i, "Ajoute d'abord un réseau avec `/lien config`.", None)
+        else:
+            view = WizardView()
+            select = discord.ui.Select(
+                placeholder="Réseau à retirer",
+                options=[discord.SelectOption(label=x["name"], value=str(x["id"]), emoji=x["emoji"]) for x in links],
+            )
+
+            async def picked(i2, values):
+                await finish(i2, view, link_remove, values[0])
+            add_select(view, select, picked)
+            await show_step(i, "Quel réseau retirer ?", view)
+
+    await interaction.followup.send("Configuration des réseaux :", view=menu({
+        "ajouter": "Ajouter ou modifier un réseau",
+        "publier": "Publier le panneau dans un salon",
+        "retirer": "Retirer un réseau",
+        "texte": "Modifier le texte du panneau",
+    }, chosen), ephemeral=True)
+
+
+bot.tree.add_command(links_group)
+
+
 @bot.event
 async def on_ready():
     init_db()
@@ -2376,6 +2606,7 @@ async def on_ready():
         _persistent_views_registered = True
         bot.add_view(WelcomeStickerView())
         bot.add_view(RolePanelView())
+        bot.add_view(LinkPanelView())
 
 
 @bot.tree.error
