@@ -221,6 +221,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS link_panel "
             "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
         )
+        cur.execute("ALTER TABLE link_networks ADD COLUMN IF NOT EXISTS color INTEGER")
 
 
 
@@ -2352,6 +2353,19 @@ bot.tree.add_command(roles_group)
 LINK_PANEL_TITLE = "Mes réseaux"
 LINK_PANEL_TEXT = "Choisis un réseau dans le menu ci-dessous."
 LINK_PANEL_COLOR = 0x9B5CF6
+LINK_COLOR_NAMES = {
+    "rouge": 0xED4245, "orange": 0xE67E22, "jaune": 0xFEE75C, "vert": 0x57F287,
+    "bleu": 0x3498DB, "violet": 0x9B5CF6, "rose": 0xEB459E, "blanc": 0xFFFFFF, "noir": 0x010101,
+}
+
+
+def parse_color(text: str) -> int | None:
+    """« #9146FF », « 9146FF » ou un nom (« rose »). None si non reconnu."""
+    value = text.strip().lower()
+    if value in LINK_COLOR_NAMES:
+        return LINK_COLOR_NAMES[value]
+    value = value.removeprefix("#")
+    return int(value, 16) if re.fullmatch(r"[0-9a-f]{6}", value) else None
 
 
 def get_links(guild_id: int) -> list[dict]:
@@ -2372,14 +2386,6 @@ def save_link_panel(guild_id: int, **fields):
     )
 
 
-def link_panel_embed(panel: dict) -> discord.Embed:
-    return discord.Embed(
-        title=panel.get("title") or LINK_PANEL_TITLE,
-        description=panel.get("body") or LINK_PANEL_TEXT,
-        color=LINK_PANEL_COLOR,
-    )
-
-
 def link_message(link: dict) -> tuple[discord.Embed, discord.ui.View]:
     """L'embed d'un réseau et son bouton de redirection."""
     title = f"{link['emoji']} {link['name']}" if link["emoji"] else link["name"]
@@ -2390,30 +2396,44 @@ def link_message(link: dict) -> tuple[discord.Embed, discord.ui.View]:
         title=title,
         url=link["url"],
         description=link["description"] or link["url"],
-        color=LINK_PANEL_COLOR,
+        color=LINK_PANEL_COLOR if link["color"] is None else link["color"],
     )
     view = discord.ui.View(timeout=None)
     view.add_item(discord.ui.Button(label=link["name"][:80], url=link["url"], emoji=link["emoji"]))
     return embed, view
 
 
-class LinkPanelView(discord.ui.View):
-    """Menu persistant des réseaux (fonctionne encore après un redémarrage)."""
+class LinkPanelView(discord.ui.LayoutView):
+    """Panneau persistant : texte et menu dans un même cadre, donc de même largeur."""
 
-    def __init__(self, links: list | None = None):
+    def __init__(self, panel: dict | None = None, links: list | None = None):
         super().__init__(timeout=None)
-        self.pick.options = [
-            discord.SelectOption(label=x["name"], value=str(x["id"]), emoji=x["emoji"]) for x in (links or [])
-        ] or [discord.SelectOption(label="Aucun réseau", value="0")]
+        panel = panel or {}
+        select = discord.ui.Select(
+            custom_id="link_panel_select",
+            placeholder="Choisis un réseau",
+            options=[
+                discord.SelectOption(label=x["name"], value=str(x["id"]), emoji=x["emoji"]) for x in (links or [])
+            ] or [discord.SelectOption(label="Aucun réseau", value="0")],
+        )
 
-    @discord.ui.select(custom_id="link_panel_select", placeholder="Choisis un réseau")
+        async def chosen(interaction: discord.Interaction):
+            await self.pick(interaction, select)
+        select.callback = chosen
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(f"### {panel.get('title') or LINK_PANEL_TITLE}"),
+            discord.ui.TextDisplay(panel.get("body") or LINK_PANEL_TEXT),
+            discord.ui.ActionRow(select),
+            accent_colour=LINK_PANEL_COLOR,
+        ))
+
     async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
         await interaction.response.defer(ephemeral=True, thinking=True)
         link_id = int(select.values[0])
         links = get_links(interaction.guild_id)
         # Remet le menu à zéro, sinon on ne peut pas rechoisir le même réseau.
         try:
-            await interaction.message.edit(view=LinkPanelView(links))
+            await interaction.message.edit(view=LinkPanelView(get_link_panel(interaction.guild_id), links))
         except discord.HTTPException:
             pass
         link = next((x for x in links if x["id"] == link_id), None)
@@ -2435,14 +2455,14 @@ async def refresh_link_panel(guild: discord.Guild) -> bool:
         return False
     try:
         await channel.get_partial_message(panel["message_id"]).edit(
-            embed=link_panel_embed(panel), view=LinkPanelView(get_links(guild.id))
+            view=LinkPanelView(panel, get_links(guild.id)), allowed_mentions=discord.AllowedMentions.none()
         )
     except discord.HTTPException:
         return False
     return True
 
 
-async def link_add(interaction: discord.Interaction, name: str, emoji_text: str, url: str, description: str):
+async def link_add(interaction: discord.Interaction, name: str, emoji_text: str, url: str, description: str, color_text: str):
     await interaction.response.defer(ephemeral=True)
     if not name or not url:
         return await roles_reply(interaction, "Il faut un nom et un lien.")
@@ -2455,15 +2475,22 @@ async def link_add(interaction: discord.Interaction, name: str, emoji_text: str,
         icon = parse_role_emoji(interaction.guild, emoji_text)
         if icon is None:
             return await roles_reply(interaction, "Emoji non reconnu (emoji classique ou emoji de ce serveur).")
+    color = None
+    if color_text:
+        color = parse_color(color_text)
+        if color is None:
+            return await roles_reply(
+                interaction, "Couleur non reconnue (code comme #9146FF, ou : " + ", ".join(LINK_COLOR_NAMES) + ")."
+            )
     links = get_links(interaction.guild_id)
     exists = name in {x["name"] for x in links}
     if not exists and len(links) >= 25:
         return await roles_reply(interaction, "Maximum 25 réseaux.")
     db_rows(
-        "INSERT INTO link_networks (guild_id, name, emoji, url, description) VALUES (%s, %s, %s, %s, %s) "
+        "INSERT INTO link_networks (guild_id, name, emoji, url, description, color) VALUES (%s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (guild_id, name) DO UPDATE SET emoji = EXCLUDED.emoji, url = EXCLUDED.url, "
-        "description = EXCLUDED.description",
-        (interaction.guild_id, name, icon, url, description or None),
+        "description = EXCLUDED.description, color = EXCLUDED.color",
+        (interaction.guild_id, name, icon, url, description or None, color),
     )
     updated = await refresh_link_panel(interaction.guild)
     verb = "mis à jour" if exists else "ajouté"
@@ -2484,7 +2511,9 @@ async def link_publish(interaction: discord.Interaction, channel: discord.TextCh
         return await roles_reply(interaction, "Ajoute d'abord au moins un réseau.")
     panel = get_link_panel(interaction.guild_id)
     try:
-        message = await channel.send(embed=link_panel_embed(panel), view=LinkPanelView(links))
+        message = await channel.send(
+            view=LinkPanelView(panel, links), allowed_mentions=discord.AllowedMentions.none()
+        )
     except discord.HTTPException:
         return await roles_reply(interaction, f"Je ne peux pas écrire dans {channel.mention} (messages et liens intégrés).")
     old = interaction.guild.get_channel(panel.get("channel_id") or 0)
@@ -2524,6 +2553,7 @@ async def link_config(interaction: discord.Interaction):
                 discord.ui.TextInput(label="Lien de redirection", placeholder="https://...", max_length=512),
                 discord.ui.TextInput(label="Texte de l'embed (facultatif)", required=False,
                                      style=discord.TextStyle.paragraph, max_length=1000),
+                discord.ui.TextInput(label="Couleur (ex : #9146FF ou rose)", required=False, max_length=20),
             ]
             await i.response.send_modal(WizardModal("Ajouter un réseau", fields, link_add))
         elif option == "texte":
