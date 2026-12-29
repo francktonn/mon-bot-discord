@@ -546,7 +546,7 @@ intents.members = True
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", 
                    intents=intents,
-                   activity=discord.CustomActivity(name="/fami help pour plus d'aides")
+                   activity=discord.Game(name="Bloons TD 6")
                   )
 
 # Messages de bienvenue avec bouton actif : {message_id: {"guild_id": int, "channel_id": int,
