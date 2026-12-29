@@ -544,7 +544,10 @@ intents.members = True
 # À activer AUSSI sur le portail développeur (onglet Bot → Message Content
 # Intent), sinon le bot refuse de démarrer (PrivilegedIntentsRequired).
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", 
+                   intents=intents,
+                   activity=discord.CustomActivity(name="/fami help pour plus d'aides")
+                  )
 
 # Messages de bienvenue avec bouton actif : {message_id: {"guild_id": int, "channel_id": int,
 # "member_mention": str, "clicked_by": set[int]}}
