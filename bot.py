@@ -50,6 +50,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
+import emoji
 import psycopg2
 import psycopg2.extras
 from discord import app_commands
@@ -207,6 +208,7 @@ def init_db():
             "REFERENCES role_categories(id) ON DELETE CASCADE, role_id BIGINT NOT NULL, "
             "PRIMARY KEY (category_id, role_id))"
         )
+        cur.execute("ALTER TABLE role_choices ADD COLUMN IF NOT EXISTS emoji TEXT")
         cur.execute(
             "CREATE TABLE IF NOT EXISTS role_panel "
             "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
@@ -1958,6 +1960,29 @@ def get_category_roles(guild_id: int, category_id: int) -> list[int]:
     return [r["role_id"] for r in rows]
 
 
+def get_category_emojis(category_id: int) -> dict[int, str]:
+    rows = db_rows("SELECT role_id, emoji FROM role_choices WHERE category_id = %s", (category_id,))
+    return {r["role_id"]: r["emoji"] for r in rows if r["emoji"]}
+
+
+def parse_role_emoji(guild: discord.Guild, text: str) -> str | None:
+    """Emoji classique (🎮) ou emoji du serveur (:nom:). None s'il n'est pas reconnu."""
+    text = text.strip()
+    if emoji.is_emoji(text):
+        return text
+    match = re.fullmatch(r"<a?:\w+:(\d+)>", text)
+    if match:
+        found = discord.utils.get(guild.emojis, id=int(match.group(1)))
+    else:
+        found = discord.utils.get(guild.emojis, name=text.strip(":"))
+    return str(found) if found else None
+
+
+def usable_emoji(guild: discord.Guild, value: str | None) -> str | None:
+    """Écarte un emoji du serveur supprimé depuis (Discord refuserait le menu)."""
+    return parse_role_emoji(guild, value) if value else None
+
+
 def get_role_panel(guild_id: int) -> dict:
     rows = db_rows("SELECT * FROM role_panel WHERE guild_id = %s", (guild_id,))
     return rows[0] if rows else {}
@@ -2020,11 +2045,18 @@ class RolePanelView(discord.ui.View):
 
         owned = {r.id for r in member.roles}
         view = WizardView()
+        icons = get_category_emojis(category_id)
         menu_roles = discord.ui.Select(
             placeholder="Coche les rôles que tu veux",
             min_values=0,
             max_values=len(roles),
-            options=[discord.SelectOption(label=r.name[:100], value=str(r.id), default=r.id in owned) for r in roles],
+            options=[
+                discord.SelectOption(
+                    label=r.name[:100], value=str(r.id), default=r.id in owned,
+                    emoji=usable_emoji(guild, icons.get(r.id)),
+                )
+                for r in roles
+            ],
         )
 
         async def apply(i: discord.Interaction, values):
@@ -2094,31 +2126,34 @@ async def roles_category_delete(interaction: discord.Interaction, category_id: s
     await roles_reply(interaction, "Catégorie supprimée ✅ (les membres gardent leurs rôles)")
 
 
-async def roles_add(interaction: discord.Interaction, category_id: int, picked: list):
+async def roles_add(interaction: discord.Interaction, category_id: int, picked, emoji_text: str):
+    """Ajoute un rôle avec son emoji ; sur un rôle déjà présent, change l'emoji."""
     await interaction.response.defer(ephemeral=True)
     existing = set(get_category_roles(interaction.guild_id, category_id))
-    added, refused = [], []
-    for value in picked:
-        role = interaction.guild.get_role(value.id)
-        if role is None:
-            continue
-        reason = role_refusal(role)
-        if not reason and interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
-            reason = "il est au-dessus de ton propre rôle"
-        if not reason and role.id not in existing and len(existing) >= 25:
-            reason = "maximum 25 rôles par catégorie"
-        if reason:
-            refused.append(f"{role.mention} : {reason}")
-            continue
-        db_rows(
-            "INSERT INTO role_choices (category_id, role_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            (category_id, role.id),
-        )
-        existing.add(role.id)
-        added.append(role.mention)
-    lines = ["✅ Ajouté : " + ", ".join(added)] if added else []
-    lines += ["⚠️ Refusé — " + r for r in refused]
-    await roles_reply(interaction, "\n".join(lines) or "Aucun rôle ajouté.")
+    role = interaction.guild.get_role(picked.id)
+    if role is None:
+        return await roles_reply(interaction, "Rôle introuvable.")
+    reason = role_refusal(role)
+    if not reason and interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+        reason = "il est au-dessus de ton propre rôle"
+    if not reason and role.id not in existing and len(existing) >= 25:
+        reason = "maximum 25 rôles par catégorie"
+    if reason:
+        return await roles_reply(interaction, f"⚠️ Refusé — {role.mention} : {reason}")
+    icon = None
+    if emoji_text:
+        icon = parse_role_emoji(interaction.guild, emoji_text)
+        if icon is None:
+            return await roles_reply(
+                interaction, "Emoji non reconnu. Mets un seul emoji (🎮) ou un emoji du serveur (`:nom:`)."
+            )
+    db_rows(
+        "INSERT INTO role_choices (category_id, role_id, emoji) VALUES (%s, %s, %s) "
+        "ON CONFLICT (category_id, role_id) DO UPDATE SET emoji = EXCLUDED.emoji",
+        (category_id, role.id, icon),
+    )
+    verb = "mis à jour" if role.id in existing else "ajouté"
+    await roles_reply(interaction, f"✅ Rôle {verb} : {icon or ''} {role.mention}")
 
 
 async def roles_remove(interaction: discord.Interaction, category_id: int, role_ids: list):
@@ -2160,7 +2195,8 @@ async def roles_show(interaction: discord.Interaction):
     embed = discord.Embed(title="Rôles à choix", color=ROLE_PANEL_COLOR)
     for category in get_role_categories(interaction.guild_id):
         ids = get_category_roles(interaction.guild_id, category["id"])
-        text = " ".join(f"<@&{i}>" for i in ids) or "*aucun rôle*"
+        icons = get_category_emojis(category["id"])
+        text = "\n".join(f"{icons.get(i, '▫️')} <@&{i}>" for i in ids) or "*aucun rôle*"
         embed.add_field(name=category["name"], value=text[:1024], inline=False)
     if not embed.fields:
         embed.description = "Aucune catégorie pour le moment."
@@ -2229,9 +2265,19 @@ async def roles_config(interaction: discord.Interaction):
                 step = WizardView()
 
                 async def picked(i3, values):
-                    await finish(i3, step, roles_add, category_id, values)
-                add_select(step, discord.ui.RoleSelect(placeholder="Rôles à ajouter", max_values=25), picked)
-                await show_step(i2, "Quels rôles ajouter ?", step)
+                    role = values[0]
+                    field = discord.ui.TextInput(
+                        label="Emoji du rôle (ex : 🎮 ou :nom:)",
+                        default=get_category_emojis(category_id).get(role.id),
+                        required=False,
+                        max_length=80,
+                    )
+
+                    async def submit(i4, text):
+                        await roles_add(i4, category_id, role, text)
+                    await i3.response.send_modal(WizardModal("Emoji du rôle", [field], submit))
+                add_select(step, discord.ui.RoleSelect(placeholder="Rôle à ajouter"), picked)
+                await show_step(i2, "Quel rôle ajouter (ou modifier) ?", step)
             await show_step(i, "Dans quelle catégorie ?", pick_category(then_roles))
         else:
             async def then_remove(i2, _view, category_id):
@@ -2260,7 +2306,7 @@ async def roles_config(interaction: discord.Interaction):
 
     await interaction.followup.send("Configuration des rôles à choix :", view=menu({
         "cat-creer": "Créer une catégorie",
-        "role-ajouter": "Ajouter des rôles à une catégorie",
+        "role-ajouter": "Ajouter un rôle et son emoji",
         "publier": "Publier le panneau dans un salon",
         "role-retirer": "Retirer des rôles d'une catégorie",
         "cat-supprimer": "Supprimer une catégorie",
