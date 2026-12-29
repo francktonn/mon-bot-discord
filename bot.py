@@ -2,13 +2,15 @@
 Bot Discord de Bienvenue
 ========================
 
-Poste un message de bienvenue personnalisable quand un nouveau membre
-rejoint le serveur, avec un bouton "🎉 Bienvenue fami" : au premier clic,
-un autocollant (choisi au hasard parmi ceux configurés par un admin) est
-envoyé dans un nouveau message qui mentionne le nouveau membre.
+Quand un nouveau membre rejoint le serveur :
+  1. une carte de bienvenue (embed + image avec sa photo de profil et son
+     pseudo) est postée dans le salon de bienvenue ;
+  2. un message avec le bouton "🎉 Bienvenue fami" est posté dans le général :
+     chaque personne peut cliquer une fois pour envoyer un autocollant (tiré au
+     hasard parmi ceux configurés) qui mentionne le nouveau membre.
 
 Commandes slash (/) :
-    /bienvenue config   -> option : salon, message, draftbot, sticker-ajouter, sticker-retirer
+    /bienvenue config   -> option : carte-salon, carte-texte, salon (général), message, draftbot, sticker-ajouter, sticker-retirer
     /bienvenue apercu   -> prévisualise la configuration actuelle
 
 Annonce du Cinédimanche (jour et heure au choix, heure de Paris ; dimanche 12h par défaut) :
@@ -51,6 +53,7 @@ import psycopg2.extras
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
 from aiohttp import web  # (aiohttp est aussi importé en entier ci-dessus pour TMDB)
 
 load_dotenv()
@@ -67,6 +70,12 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 EMBED_COLOR = 0x5865F2  # blurple
 
 DEFAULT_WELCOME_TEMPLATE = "Bienvenue {membre} sur **{serveur}** ! 🎉"
+
+# Carte de bienvenue (embed + image) postée dans le salon de bienvenue.
+DEFAULT_CARD_TEMPLATE = "🎉 Bienvenue **{pseudo}** 🎉 !"
+CARD_TITLE = "Ho ! Un nouveau membre !"
+CARD_COLOR = 0xE0704F  # barre orange à gauche de l'embed
+CARD_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Montserrat-Bold.ttf")
 
 # Annonce du Cinédimanche : le jour et l'heure se règlent avec /cine config
 # (heure de Paris). Par défaut : dimanche 12h00. Si le bot était éteint ou en
@@ -165,6 +174,8 @@ def init_db():
         cur.execute(
             "ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS draftbot_channel_id BIGINT"
         )
+        cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS card_channel_id BIGINT")
+        cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS card_message TEXT")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS film_poster TEXT")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_day INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_hour INTEGER")
@@ -252,6 +263,39 @@ def set_draftbot(guild_id: int, bot_id: int | None, channel_id: int | None):
             """,
             (guild_id, bot_id, channel_id),
         )
+
+
+def set_card_channel(guild_id: int, channel_id: int):
+    """0 = carte désactivée volontairement (NULL = jamais réglée)."""
+    with get_db() as db, db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO welcome_config (guild_id, card_channel_id) VALUES (%s, %s)
+            ON CONFLICT (guild_id) DO UPDATE SET card_channel_id = EXCLUDED.card_channel_id
+            """,
+            (guild_id, channel_id),
+        )
+
+
+def set_card_message(guild_id: int, template: str):
+    with get_db() as db, db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO welcome_config (guild_id, card_message) VALUES (%s, %s)
+            ON CONFLICT (guild_id) DO UPDATE SET card_message = EXCLUDED.card_message
+            """,
+            (guild_id, template),
+        )
+
+
+def card_channel_of(config: dict | None) -> int | None:
+    """Salon de la carte. Tant qu'il n'a pas été choisi, on reprend le salon où
+    DraftBot postait : c'est le salon de bienvenue."""
+    if not config:
+        return None
+    if config.get("card_channel_id") is None:
+        return config.get("draftbot_channel_id")
+    return config["card_channel_id"] or None
 
 
 def add_welcome_sticker(guild_id: int, sticker_id: int, sticker_name: str):
@@ -562,25 +606,86 @@ class WelcomeStickerView(discord.ui.View):
             pass
 
 
-async def send_welcome_message(member: discord.Member):
-    """Poste le message de bienvenue (+ bouton à sticker) pour ce membre, une seule fois."""
-    if is_known_member(member.guild.id, member.id):
-        print(f"[bienvenue] {member} a déjà été accueilli sur {member.guild.name} — on ignore.")
-        return
+def _card_font(size: int):
+    try:
+        return ImageFont.truetype(CARD_FONT, size)
+    except OSError:  # fichier de police absent : police intégrée à Pillow
+        return ImageFont.load_default(size=size)
 
-    print(f"[bienvenue] send_welcome_message appelé pour {member} (id={member.id}, pending={member.pending}) sur {member.guild.name}")
 
-    config = get_welcome_config(member.guild.id)
-    if config is None or not config.get("channel_id"):
-        print(f"[bienvenue] Aucun salon configuré pour {member.guild.name} (config={config}) — abandon.")
-        return  # Système de bienvenue non configuré sur ce serveur
+def render_welcome_card(avatar_bytes: bytes, server_name: str) -> io.BytesIO:
+    """Dessine l'image : photo de profil ronde à gauche, texte à droite."""
+    width, height, size = 1000, 300, 220
+    card = Image.new("RGB", (width, height), (43, 45, 49))
 
-    channel = member.guild.get_channel(config["channel_id"])
-    if channel is None:
-        print(f"[bienvenue] Salon {config['channel_id']} introuvable (supprimé ?) sur {member.guild.name} — abandon.")
-        return
+    avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((size, size), Image.LANCZOS)
+    # Masque dessiné en grand puis réduit, pour un cercle aux bords lisses.
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    mask = mask.resize((size, size), Image.LANCZOS)
+    backdrop = Image.new("RGBA", (size, size), (30, 31, 34, 255))
+    backdrop.alpha_composite(avatar)
+    card.paste(backdrop.convert("RGB"), (40, (height - size) // 2), mask)
 
-    template = config.get("message_template") or DEFAULT_WELCOME_TEMPLATE
+    draw = ImageDraw.Draw(card)
+    left, max_width = 300, width - 300 - 30
+    # La police ne sait pas dessiner les emojis : on les retire du nom du serveur.
+    name = "".join(c for c in server_name if ord(c) < 0x2500).strip() or "le serveur"
+
+    def line(text: str, y: int, font_size: int):
+        font = _card_font(font_size)
+        while draw.textlength(text, font=font) > max_width and font_size > 24:
+            font_size -= 2
+            font = _card_font(font_size)
+        while draw.textlength(text, font=font) > max_width and len(text) > 2:
+            text = text[:-2] + "…"
+        draw.text((left, y), text, font=font, fill=(255, 255, 255), anchor="lm")
+
+    line("Bienvenue", 92, 100)
+    line("sur le serveur Discord", 180, 44)
+    line(name, 232, 50)
+
+    output = io.BytesIO()
+    card.save(output, "PNG")
+    output.seek(0)
+    return output
+
+
+def fill_card_template(template: str, member: discord.Member) -> str:
+    return (
+        template.replace("{pseudo}", discord.utils.escape_markdown(member.display_name))
+        .replace("{membre}", member.mention)
+        .replace("{serveur}", member.guild.name)
+    )
+
+
+async def build_welcome_card(member: discord.Member, template: str) -> tuple[discord.Embed, discord.File | None]:
+    embed = discord.Embed(title=CARD_TITLE, description=fill_card_template(template, member), color=CARD_COLOR)
+    try:
+        avatar = await member.display_avatar.replace(size=256, static_format="png").read()
+        image = await asyncio.to_thread(render_welcome_card, avatar, member.guild.name)
+    except Exception:
+        # Sans image, on garde quand même la photo de profil en vignette.
+        traceback.print_exc()
+        embed.set_thumbnail(url=member.display_avatar.url)
+        return embed, None
+    embed.set_image(url="attachment://bienvenue.png")
+    return embed, discord.File(image, filename="bienvenue.png")
+
+
+async def send_welcome_card(member: discord.Member, channel, template: str):
+    embed, file = await build_welcome_card(member, template)
+    extra = {"file": file} if file else {}
+    try:
+        await channel.send(content=member.mention, embed=embed, **extra)
+        print(f"[bienvenue] Carte envoyée dans #{channel.name} pour {member}.")
+    except discord.HTTPException as e:
+        print(f"[bienvenue] Carte non envoyée dans #{channel.name} (permissions « Intégrer des liens » "
+              f"et « Joindre des fichiers » ?) : {e!r}")
+
+
+async def send_welcome_button(member: discord.Member, channel, template: str):
+    """Message dans le général, avec le bouton à autocollant."""
     content = template.replace("{membre}", member.mention).replace("{serveur}", member.guild.name)
 
     # Le bouton (et donc le sticker) n'a d'intérêt que s'il y a des stickers
@@ -588,20 +693,12 @@ async def send_welcome_message(member: discord.Member):
     has_stickers = bool(get_welcome_stickers(member.guild.id))
     view = WelcomeStickerView() if has_stickers else None
 
-    # On marque le membre comme accueilli AVANT d'envoyer, pour éviter tout
-    # doublon si plusieurs déclencheurs (join, changement de rôle, synchro
-    # périodique) se déclenchaient pour la même personne.
-    mark_known_member(member.guild.id, member.id)
-
     try:
         welcome_message = await channel.send(content=content, view=view)
         print(f"[bienvenue] Message envoyé avec succès dans #{channel.name} pour {member}.")
     except discord.Forbidden:
         print(f"[bienvenue] Permission refusée pour envoyer dans #{channel.name} sur {member.guild.name}.")
         return
-    except Exception as e:
-        print(f"[bienvenue] Erreur inattendue lors de l'envoi : {e!r}")
-        raise
 
     if has_stickers:
         pending_welcome_buttons[welcome_message.id] = {
@@ -610,6 +707,31 @@ async def send_welcome_message(member: discord.Member):
             "member_mention": member.mention,
             "clicked_by": set(),
         }
+
+
+async def send_welcome_message(member: discord.Member):
+    """Accueille ce membre (carte + message du général), une seule fois."""
+    if is_known_member(member.guild.id, member.id):
+        print(f"[bienvenue] {member} a déjà été accueilli sur {member.guild.name} — on ignore.")
+        return
+
+    config = get_welcome_config(member.guild.id)
+    card_id = card_channel_of(config)
+    card_channel = member.guild.get_channel(card_id) if card_id else None
+    general_id = config.get("channel_id") if config else None
+    general = member.guild.get_channel(general_id) if general_id else None
+    if card_channel is None and general is None:
+        print(f"[bienvenue] Aucun salon utilisable sur {member.guild.name} (config={config}) — abandon.")
+        return
+
+    # On marque le membre comme accueilli AVANT le premier await, pour éviter
+    # tout doublon si plusieurs déclencheurs arrivent pour la même personne.
+    mark_known_member(member.guild.id, member.id)
+
+    if card_channel is not None:
+        await send_welcome_card(member, card_channel, config.get("card_message") or DEFAULT_CARD_TEMPLATE)
+    if general is not None:
+        await send_welcome_button(member, general, config.get("message_template") or DEFAULT_WELCOME_TEMPLATE)
 
 
 @bot.event
@@ -637,6 +759,18 @@ async def on_message(message: discord.Message):
         if idea_config and message.channel.id == idea_config["channel_id"]:
             await handle_idea(message, idea_config["forum_id"])
             return
+
+    # Deuxième filet : le message système « X a rejoint le serveur » de Discord
+    # (à activer dans les paramètres du serveur), utile si DraftBot est coupé.
+    if message.guild is not None and message.type == discord.MessageType.new_member:
+        member = message.author
+        if not isinstance(member, discord.Member):
+            try:
+                member = await message.guild.fetch_member(member.id)
+            except discord.HTTPException:
+                member = None
+        if member is not None and not member.bot:
+            await send_welcome_message(member)
 
     # Filet de sécurité pour les arrivées que Discord ne signale jamais à
     # notre bot (bug connu avec les comptes liés à une intégration comme
@@ -686,9 +820,34 @@ async def bienvenue_salon(interaction: discord.Interaction, salon: discord.TextC
     set_welcome_channel(interaction.guild_id, salon.id if salon else None)
 
     if salon:
-        await interaction.followup.send(f"Les messages de bienvenue seront postés dans {salon.mention} ✅", ephemeral=True)
+        await interaction.followup.send(f"Le message avec le bouton sera posté dans {salon.mention} ✅", ephemeral=True)
     else:
-        await interaction.followup.send("Système de bienvenue désactivé.", ephemeral=True)
+        await interaction.followup.send("Message du général désactivé.", ephemeral=True)
+
+
+async def bienvenue_carte_salon(interaction: discord.Interaction, salon: discord.TextChannel = None):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "Il te faut la permission \"Gérer le serveur\" pour configurer la bienvenue.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    set_card_channel(interaction.guild_id, salon.id if salon else 0)
+    texte = f"Les cartes de bienvenue seront postées dans {salon.mention} ✅" if salon else "Carte de bienvenue désactivée."
+    await interaction.followup.send(texte, ephemeral=True)
+
+
+async def bienvenue_carte_texte(interaction: discord.Interaction, texte: str):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "Il te faut la permission \"Gérer le serveur\" pour configurer la bienvenue.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    set_card_message(interaction.guild_id, texte)
+    await interaction.followup.send("Texte de la carte mis à jour ✅ (vérifie avec `/bienvenue apercu`)", ephemeral=True)
 
 
 async def bienvenue_message(interaction: discord.Interaction, texte: str):
@@ -911,23 +1070,40 @@ async def bienvenue_config(interaction: discord.Interaction):
 
     async def chosen(i: discord.Interaction, option: str):
         view = WizardView()
-        if option == "salon":
+        if option == "carte-salon":
+            async def pick_card(i2, channel):
+                await finish(i2, view, bienvenue_carte_salon, channel)
+
+            async def disable_card(i2):
+                await finish(i2, view, bienvenue_carte_salon, None)
+            add_channel_select(view, "Salon de la carte de bienvenue", pick_card)
+            add_button(view, "Désactiver", disable_card, discord.ButtonStyle.danger)
+            await show_step(i, "Dans quel salon poster la carte de bienvenue ?", view)
+        elif option == "carte-texte":
+            field = discord.ui.TextInput(
+                label="Texte ({pseudo}, {membre}, {serveur})",
+                style=discord.TextStyle.paragraph,
+                default=(config.get("card_message") or DEFAULT_CARD_TEMPLATE)[:1500],
+                max_length=1500,
+            )
+            await i.response.send_modal(WizardModal("Texte de la carte", [field], bienvenue_carte_texte))
+        elif option == "salon":
             async def pick(i2, channel):
                 await finish(i2, view, bienvenue_salon, channel)
 
             async def disable(i2):
                 await finish(i2, view, bienvenue_salon, None)
-            add_channel_select(view, "Salon de bienvenue", pick)
+            add_channel_select(view, "Salon général", pick)
             add_button(view, "Désactiver", disable, discord.ButtonStyle.danger)
-            await show_step(i, "Dans quel salon poster les messages de bienvenue ?", view)
+            await show_step(i, "Dans quel salon poster le message avec le bouton (général) ?", view)
         elif option == "message":
             field = discord.ui.TextInput(
-                label="Message (avec {membre} et {serveur})",
+                label="Message du général ({membre}, {serveur})",
                 style=discord.TextStyle.paragraph,
                 default=(config.get("message_template") or DEFAULT_WELCOME_TEMPLATE)[:1500],
                 max_length=1500,
             )
-            await i.response.send_modal(WizardModal("Message de bienvenue", [field], bienvenue_message))
+            await i.response.send_modal(WizardModal("Message du général", [field], bienvenue_message))
         elif option == "draftbot":
             async def pick_bot(i2, values):
                 user = values[0]
@@ -956,8 +1132,10 @@ async def bienvenue_config(interaction: discord.Interaction):
             await show_step(i, "Quel autocollant ?", sticker_picker(stickers, action))
 
     await interaction.followup.send("Configuration de la bienvenue :", view=menu({
-        "salon": "Choisir le salon",
-        "message": "Modifier le message",
+        "carte-salon": "Carte : choisir le salon de bienvenue",
+        "carte-texte": "Carte : modifier le texte",
+        "salon": "Bouton : choisir le salon général",
+        "message": "Bouton : modifier le message",
         "draftbot": "Suivre un autre bot (DraftBot)",
         "sticker-ajouter": "Ajouter un autocollant",
         "sticker-retirer": "Retirer un autocollant",
@@ -986,11 +1164,18 @@ async def bienvenue_apercu(interaction: discord.Interaction):
     else:
         draftbot_txt = "*aucun (désactivé)*"
 
-    embed = discord.Embed(title="Aperçu du message de bienvenue", description=exemple, color=EMBED_COLOR)
-    embed.add_field(name="Salon", value=salon_txt, inline=False)
+    card_id = card_channel_of(config)
+    card_template = (config.get("card_message") if config else None) or DEFAULT_CARD_TEMPLATE
+    card_embed, card_file = await build_welcome_card(interaction.user, card_template)
+
+    embed = discord.Embed(title="Aperçu du message du général", description=exemple, color=EMBED_COLOR)
+    embed.add_field(name="Salon général (bouton)", value=salon_txt, inline=False)
+    embed.add_field(name="Salon de la carte", value=f"<#{card_id}>" if card_id else "*non configuré*", inline=False)
     embed.add_field(name="Autocollants dans le tirage", value=stickers_txt, inline=False)
     embed.add_field(name="Filet de sécurité (bot de référence)", value=draftbot_txt, inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
+    extra = {"file": card_file} if card_file else {}
+    await interaction.followup.send(embed=card_embed, ephemeral=True, **extra)
 
 
 bot.tree.add_command(welcome_group)
