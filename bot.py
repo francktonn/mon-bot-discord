@@ -25,6 +25,9 @@ Boîte à idées de streams (anonyme) :
 Chaque message écrit dans le salon est supprimé, puis republié par le bot dans
 le forum (un post par idée) avec les réactions ✅ et ❌.
 
+Rôles à choix :
+    /roles config       -> catégories, rôles, texte et publication du panneau
+
 Les données sont stockées dans une base PostgreSQL externe (Neon, Supabase, ou
 tout autre Postgres compatible), configurée via la variable d'environnement
 DATABASE_URL. Contrairement à un fichier SQLite local, cette base survit aux
@@ -195,6 +198,20 @@ def init_db():
             )
             """
         )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS role_categories "
+            "(id SERIAL PRIMARY KEY, guild_id BIGINT NOT NULL, name TEXT NOT NULL)"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS role_choices (category_id INTEGER NOT NULL "
+            "REFERENCES role_categories(id) ON DELETE CASCADE, role_id BIGINT NOT NULL, "
+            "PRIMARY KEY (category_id, role_id))"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS role_panel "
+            "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
+        )
+
 
 
 def is_known_member(guild_id: int, member_id: int) -> bool:
@@ -1902,6 +1919,359 @@ async def idees_config(interaction: discord.Interaction):
 bot.tree.add_command(idees_group)
 
 
+# ---------------------------------------------------------------------------
+# Rôles à choix : un panneau (embed + menu des catégories) dans un salon.
+# Le membre choisit une catégorie, puis coche ou décoche ses rôles.
+# ---------------------------------------------------------------------------
+
+ROLE_PANEL_TITLE = "Choisissez vos rôles !"
+ROLE_PANEL_TEXT = (
+    "Vous pouvez choisir vos rôles grâce au menu déroulant ci-dessous.\n\n"
+    "**Merci de ne pas spammer les choix de rôles pour éviter tout souci !**"
+)
+ROLE_PANEL_COLOR = 0x9B5CF6
+# Permissions qu'un rôle en libre-service ne doit jamais donner.
+ROLE_FORBIDDEN_PERMS = (
+    "administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages",
+    "manage_webhooks", "manage_nicknames", "manage_expressions", "manage_threads", "manage_events",
+    "kick_members", "ban_members", "moderate_members", "mention_everyone", "view_audit_log",
+    "move_members", "mute_members", "deafen_members",
+)
+
+
+def db_rows(query: str, params: tuple = ()) -> list[dict]:
+    with get_db() as db, db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(query, params)
+        return [dict(r) for r in cur.fetchall()] if cur.description else []
+
+
+def get_role_categories(guild_id: int) -> list[dict]:
+    return db_rows("SELECT id, name FROM role_categories WHERE guild_id = %s ORDER BY id", (guild_id,))
+
+
+def get_category_roles(guild_id: int, category_id: int) -> list[int]:
+    rows = db_rows(
+        "SELECT c.role_id FROM role_choices c JOIN role_categories k ON k.id = c.category_id "
+        "WHERE k.guild_id = %s AND k.id = %s",
+        (guild_id, category_id),
+    )
+    return [r["role_id"] for r in rows]
+
+
+def get_role_panel(guild_id: int) -> dict:
+    rows = db_rows("SELECT * FROM role_panel WHERE guild_id = %s", (guild_id,))
+    return rows[0] if rows else {}
+
+
+def save_role_panel(guild_id: int, **fields):
+    columns = [c for c in ("channel_id", "message_id", "title", "body") if c in fields]
+    db_rows(
+        f"INSERT INTO role_panel (guild_id, {', '.join(columns)}) VALUES (%s{', %s' * len(columns)}) "
+        f"ON CONFLICT (guild_id) DO UPDATE SET {', '.join(f'{c} = EXCLUDED.{c}' for c in columns)}",
+        (guild_id, *[fields[c] for c in columns]),
+    )
+
+
+def role_refusal(role: discord.Role) -> str | None:
+    """Pourquoi ce rôle ne peut pas être en libre-service (None s'il le peut)."""
+    if role.is_default() or role.managed:
+        return "rôle automatique ou géré par une application"
+    if any(getattr(role.permissions, p, False) for p in ROLE_FORBIDDEN_PERMS):
+        return "il donne des permissions de modération"
+    if role >= role.guild.me.top_role:
+        return "il est au-dessus de mon rôle (remonte mon rôle dans la liste)"
+    return None
+
+
+def role_panel_embed(panel: dict) -> discord.Embed:
+    return discord.Embed(
+        title=panel.get("title") or ROLE_PANEL_TITLE,
+        description=panel.get("body") or ROLE_PANEL_TEXT,
+        color=ROLE_PANEL_COLOR,
+    )
+
+
+class RolePanelView(discord.ui.View):
+    """Menu persistant du panneau (fonctionne encore après un redémarrage)."""
+
+    def __init__(self, categories: list | None = None):
+        super().__init__(timeout=None)
+        self.pick.options = [
+            discord.SelectOption(label=c["name"], value=str(c["id"])) for c in (categories or [])
+        ] or [discord.SelectOption(label="Aucune catégorie", value="0")]
+
+    @discord.ui.select(custom_id="role_panel_select", placeholder="Choisis tes rôles")
+    async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild, member = interaction.guild, interaction.user
+        category_id = int(select.values[0])
+        roles = [guild.get_role(i) for i in get_category_roles(guild.id, category_id)]
+        roles = sorted((r for r in roles if r and not role_refusal(r)), reverse=True)[:25]
+
+        # Remet le menu à zéro, sinon on ne peut pas rechoisir la même catégorie.
+        try:
+            await interaction.message.edit(view=RolePanelView(get_role_categories(guild.id)))
+        except discord.HTTPException:
+            pass
+
+        if not roles:
+            await interaction.followup.send("Aucun rôle disponible dans cette catégorie pour le moment.", ephemeral=True)
+            return
+
+        owned = {r.id for r in member.roles}
+        view = WizardView()
+        menu_roles = discord.ui.Select(
+            placeholder="Coche les rôles que tu veux",
+            min_values=0,
+            max_values=len(roles),
+            options=[discord.SelectOption(label=r.name[:100], value=str(r.id), default=r.id in owned) for r in roles],
+        )
+
+        async def apply(i: discord.Interaction, values):
+            await i.response.defer()
+            wanted = {int(v) for v in values}
+            current = {r.id for r in i.user.roles}
+            to_add = [r for r in roles if r.id in wanted and r.id not in current and not role_refusal(r)]
+            to_remove = [r for r in roles if r.id not in wanted and r.id in current]
+            try:
+                if to_add:
+                    await i.user.add_roles(*to_add, reason="Rôles à choix")
+                if to_remove:
+                    await i.user.remove_roles(*to_remove, reason="Rôles à choix")
+            except discord.HTTPException:
+                text = "Je n'ai pas pu modifier tes rôles. Préviens un admin (permission « Gérer les rôles »)."
+            else:
+                lines = []
+                if to_add:
+                    lines.append("✅ Ajouté : " + ", ".join(r.mention for r in to_add))
+                if to_remove:
+                    lines.append("➖ Retiré : " + ", ".join(r.mention for r in to_remove))
+                text = "\n".join(lines) or "Aucun changement."
+            view.stop()
+            await i.edit_original_response(content=text, view=None)
+
+        add_select(view, menu_roles, apply)
+        await interaction.followup.send("Tes rôles (décoche pour retirer) :", view=view, ephemeral=True)
+
+
+async def refresh_role_panel(guild: discord.Guild) -> bool:
+    """Met à jour le panneau déjà publié. False s'il n'y en a pas (ou plus)."""
+    panel = get_role_panel(guild.id)
+    channel = guild.get_channel(panel.get("channel_id") or 0)
+    if channel is None or not panel.get("message_id"):
+        return False
+    try:
+        await channel.get_partial_message(panel["message_id"]).edit(
+            embed=role_panel_embed(panel), view=RolePanelView(get_role_categories(guild.id))
+        )
+    except discord.HTTPException:
+        return False
+    return True
+
+
+async def roles_reply(interaction: discord.Interaction, text: str):
+    await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def roles_category_add(interaction: discord.Interaction, name: str):
+    await interaction.response.defer(ephemeral=True)
+    categories = get_role_categories(interaction.guild_id)
+    if not name:
+        return await roles_reply(interaction, "Il faut donner un nom à la catégorie.")
+    if any(c["name"].casefold() == name.casefold() for c in categories):
+        return await roles_reply(interaction, "Cette catégorie existe déjà.")
+    if len(categories) >= 25:
+        return await roles_reply(interaction, "Maximum 25 catégories.")
+    db_rows("INSERT INTO role_categories (guild_id, name) VALUES (%s, %s)", (interaction.guild_id, name))
+    await refresh_role_panel(interaction.guild)
+    await roles_reply(interaction, f"Catégorie **{name}** créée ✅ Ajoute-lui des rôles avec `/roles config`.")
+
+
+async def roles_category_delete(interaction: discord.Interaction, category_id: str):
+    await interaction.response.defer(ephemeral=True)
+    db_rows("DELETE FROM role_categories WHERE guild_id = %s AND id = %s", (interaction.guild_id, int(category_id)))
+    await refresh_role_panel(interaction.guild)
+    await roles_reply(interaction, "Catégorie supprimée ✅ (les membres gardent leurs rôles)")
+
+
+async def roles_add(interaction: discord.Interaction, category_id: int, picked: list):
+    await interaction.response.defer(ephemeral=True)
+    existing = set(get_category_roles(interaction.guild_id, category_id))
+    added, refused = [], []
+    for value in picked:
+        role = interaction.guild.get_role(value.id)
+        if role is None:
+            continue
+        reason = role_refusal(role)
+        if not reason and interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+            reason = "il est au-dessus de ton propre rôle"
+        if not reason and role.id not in existing and len(existing) >= 25:
+            reason = "maximum 25 rôles par catégorie"
+        if reason:
+            refused.append(f"{role.mention} : {reason}")
+            continue
+        db_rows(
+            "INSERT INTO role_choices (category_id, role_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (category_id, role.id),
+        )
+        existing.add(role.id)
+        added.append(role.mention)
+    lines = ["✅ Ajouté : " + ", ".join(added)] if added else []
+    lines += ["⚠️ Refusé — " + r for r in refused]
+    await roles_reply(interaction, "\n".join(lines) or "Aucun rôle ajouté.")
+
+
+async def roles_remove(interaction: discord.Interaction, category_id: int, role_ids: list):
+    await interaction.response.defer(ephemeral=True)
+    for role_id in role_ids:
+        db_rows("DELETE FROM role_choices WHERE category_id = %s AND role_id = %s", (category_id, int(role_id)))
+    await roles_reply(interaction, "Rôles retirés de la catégorie ✅")
+
+
+async def roles_publish(interaction: discord.Interaction, channel: discord.TextChannel):
+    await interaction.response.defer(ephemeral=True)
+    categories = get_role_categories(interaction.guild_id)
+    if not categories:
+        return await roles_reply(interaction, "Crée d'abord au moins une catégorie.")
+    panel = get_role_panel(interaction.guild_id)
+    try:
+        message = await channel.send(embed=role_panel_embed(panel), view=RolePanelView(categories))
+    except discord.HTTPException:
+        return await roles_reply(interaction, f"Je ne peux pas écrire dans {channel.mention} (messages et liens intégrés).")
+    old = interaction.guild.get_channel(panel.get("channel_id") or 0)
+    save_role_panel(interaction.guild_id, channel_id=channel.id, message_id=message.id)
+    if old and panel.get("message_id"):
+        try:
+            await old.get_partial_message(panel["message_id"]).delete()
+        except discord.HTTPException:
+            pass
+    await roles_reply(interaction, f"Panneau publié dans {channel.mention} ✅")
+
+
+async def roles_text(interaction: discord.Interaction, title: str, body: str):
+    await interaction.response.defer(ephemeral=True)
+    save_role_panel(interaction.guild_id, title=title, body=body)
+    updated = await refresh_role_panel(interaction.guild)
+    await roles_reply(interaction, "Texte mis à jour ✅" + ("" if updated else " (publie le panneau pour le voir)"))
+
+
+async def roles_show(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(title="Rôles à choix", color=ROLE_PANEL_COLOR)
+    for category in get_role_categories(interaction.guild_id):
+        ids = get_category_roles(interaction.guild_id, category["id"])
+        text = " ".join(f"<@&{i}>" for i in ids) or "*aucun rôle*"
+        embed.add_field(name=category["name"], value=text[:1024], inline=False)
+    if not embed.fields:
+        embed.description = "Aucune catégorie pour le moment."
+    panel = get_role_panel(interaction.guild_id)
+    if panel.get("channel_id"):
+        embed.add_field(name="Panneau publié dans", value=f"<#{panel['channel_id']}>", inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+roles_group = app_commands.Group(name="roles", description="Rôles à choix")
+
+
+@roles_group.command(name="config", description="Configurer les rôles à choix pas à pas")
+async def roles_config(interaction: discord.Interaction):
+    perms = interaction.user.guild_permissions if interaction.guild else None
+    if perms is None or not (perms.manage_guild and perms.manage_roles):
+        await interaction.response.send_message(
+            "Il te faut les permissions « Gérer le serveur » et « Gérer les rôles ».", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    categories = get_role_categories(interaction.guild_id)
+    panel = get_role_panel(interaction.guild_id)
+
+    def pick_category(callback) -> WizardView:
+        view = WizardView()
+        select = discord.ui.Select(
+            placeholder="Choisis une catégorie",
+            options=[discord.SelectOption(label=c["name"], value=str(c["id"])) for c in categories],
+        )
+
+        async def chosen(i, values):
+            await callback(i, view, int(values[0]))
+        add_select(view, select, chosen)
+        return view
+
+    async def chosen(i: discord.Interaction, option: str):
+        if option == "cat-creer":
+            field = discord.ui.TextInput(label="Nom (ex : Jeux, Sports)", max_length=80)
+            await i.response.send_modal(WizardModal("Nouvelle catégorie", [field], roles_category_add))
+        elif option == "texte":
+            fields = [
+                discord.ui.TextInput(label="Titre", max_length=256,
+                                     default=panel.get("title") or ROLE_PANEL_TITLE),
+                discord.ui.TextInput(label="Texte", style=discord.TextStyle.paragraph, max_length=2000,
+                                     default=panel.get("body") or ROLE_PANEL_TEXT),
+            ]
+            await i.response.send_modal(WizardModal("Texte du panneau", fields, roles_text))
+        elif option == "voir":
+            await roles_show(i)
+        elif option == "publier":
+            view = WizardView()
+
+            async def publish(i2, channel):
+                await finish(i2, view, roles_publish, channel)
+            add_channel_select(view, "Salon du panneau", publish)
+            await show_step(i, "Dans quel salon publier le panneau ?", view)
+        elif not categories:
+            await show_step(i, "Crée d'abord une catégorie avec `/roles config`.", None)
+        elif option == "cat-supprimer":
+            async def delete(i2, view, category_id):
+                await finish(i2, view, roles_category_delete, str(category_id))
+            await show_step(i, "Quelle catégorie supprimer ?", pick_category(delete))
+        elif option == "role-ajouter":
+            async def then_roles(i2, _view, category_id):
+                step = WizardView()
+
+                async def picked(i3, values):
+                    await finish(i3, step, roles_add, category_id, values)
+                add_select(step, discord.ui.RoleSelect(placeholder="Rôles à ajouter", max_values=25), picked)
+                await show_step(i2, "Quels rôles ajouter ?", step)
+            await show_step(i, "Dans quelle catégorie ?", pick_category(then_roles))
+        else:
+            async def then_remove(i2, _view, category_id):
+                ids = get_category_roles(i2.guild_id, category_id)[:25]
+                if not ids:
+                    await show_step(i2, "Cette catégorie n'a aucun rôle.", None)
+                    return
+                step = WizardView()
+                select = discord.ui.Select(
+                    placeholder="Rôles à retirer",
+                    max_values=len(ids),
+                    options=[
+                        discord.SelectOption(
+                            label=(r.name if (r := i2.guild.get_role(x)) else f"Rôle supprimé ({x})")[:100],
+                            value=str(x),
+                        )
+                        for x in ids
+                    ],
+                )
+
+                async def picked(i3, values):
+                    await finish(i3, step, roles_remove, category_id, values)
+                add_select(step, select, picked)
+                await show_step(i2, "Quels rôles retirer ?", step)
+            await show_step(i, "Dans quelle catégorie ?", pick_category(then_remove))
+
+    await interaction.followup.send("Configuration des rôles à choix :", view=menu({
+        "cat-creer": "Créer une catégorie",
+        "role-ajouter": "Ajouter des rôles à une catégorie",
+        "publier": "Publier le panneau dans un salon",
+        "role-retirer": "Retirer des rôles d'une catégorie",
+        "cat-supprimer": "Supprimer une catégorie",
+        "texte": "Modifier le texte du panneau",
+        "voir": "Voir la configuration",
+    }, chosen), ephemeral=True)
+
+
+bot.tree.add_command(roles_group)
+
+
 @bot.event
 async def on_ready():
     init_db()
@@ -1941,6 +2311,7 @@ async def on_ready():
     if not _persistent_views_registered:
         _persistent_views_registered = True
         bot.add_view(WelcomeStickerView())
+        bot.add_view(RolePanelView())
 
 
 @bot.tree.error
