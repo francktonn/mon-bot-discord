@@ -224,6 +224,14 @@ def init_db():
         cur.execute("ALTER TABLE link_networks ADD COLUMN IF NOT EXISTS color INTEGER")
         cur.execute("CREATE TABLE IF NOT EXISTS vocal_config (guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL)")
         cur.execute("CREATE TABLE IF NOT EXISTS vocal_temp (channel_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL)")
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS polls (message_id BIGINT PRIMARY KEY, question TEXT NOT NULL, "
+            "options TEXT NOT NULL)"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS poll_votes (message_id BIGINT NOT NULL REFERENCES polls(message_id) "
+            "ON DELETE CASCADE, user_id BIGINT NOT NULL, choice INTEGER NOT NULL, PRIMARY KEY (message_id, user_id))"
+        )
 
 
 
@@ -2734,6 +2742,113 @@ async def vocal_config_command(interaction: discord.Interaction):
 bot.tree.add_command(vocal_group)
 
 
+# ---------------------------------------------------------------------------
+# Sondages anonymes : /sondage ouvre un formulaire, les membres votent avec un
+# menu et peuvent changer de réponse. Seuls les totaux sont affichés.
+# ---------------------------------------------------------------------------
+
+POLL_COLOR = 0x9B5CF6
+POLL_MAX_OPTIONS = 10
+
+
+def get_poll(message_id: int) -> dict | None:
+    rows = db_rows("SELECT question, options FROM polls WHERE message_id = %s", (message_id,))
+    if not rows:
+        return None
+    return {"question": rows[0]["question"], "options": json.loads(rows[0]["options"])}
+
+
+def get_poll_counts(message_id: int) -> dict[int, int]:
+    rows = db_rows(
+        "SELECT choice, COUNT(*) AS total FROM poll_votes WHERE message_id = %s GROUP BY choice", (message_id,)
+    )
+    return {r["choice"]: r["total"] for r in rows}
+
+
+def poll_embed(question: str, options: list[str], counts: dict[int, int]) -> discord.Embed:
+    total = sum(counts.values())
+    lines = []
+    for index, option in enumerate(options):
+        votes = counts.get(index, 0)
+        percent = round(votes * 100 / total) if total else 0
+        filled = round(percent / 10)
+        lines.append(
+            f"**{discord.utils.escape_markdown(option)}**\n"
+            f"`{'█' * filled}{'░' * (10 - filled)}` {percent} % ({votes} vote{'s' if votes > 1 else ''})"
+        )
+    embed = discord.Embed(title=f"📊 {question}"[:256], description="\n\n".join(lines), color=POLL_COLOR)
+    embed.set_footer(text=f"Votes anonymes • {total} participant{'s' if total > 1 else ''}")
+    return embed
+
+
+class PollView(discord.ui.View):
+    """Menu de vote persistant : le sondage est retrouvé grâce à l'identifiant du message."""
+
+    def __init__(self, options: list[str] | None = None):
+        super().__init__(timeout=None)
+        self.pick.options = [
+            discord.SelectOption(label=o, value=str(i)) for i, o in enumerate(options or ["Sondage"])
+        ]
+
+    @discord.ui.select(custom_id="poll_select", placeholder="Vote (tu peux changer quand tu veux)")
+    async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
+        await interaction.response.defer()
+        message_id, choice = interaction.message.id, int(select.values[0])
+        poll = get_poll(message_id)
+        if poll is None or choice >= len(poll["options"]):
+            await interaction.followup.send("Ce sondage n'est plus disponible.", ephemeral=True)
+            return
+        db_rows(
+            "INSERT INTO poll_votes (message_id, user_id, choice) VALUES (%s, %s, %s) "
+            "ON CONFLICT (message_id, user_id) DO UPDATE SET choice = EXCLUDED.choice",
+            (message_id, interaction.user.id, choice),
+        )
+        # Renvoyer la vue remet le menu à zéro, pour pouvoir revoter ensuite.
+        await interaction.edit_original_response(
+            embed=poll_embed(poll["question"], poll["options"], get_poll_counts(message_id)),
+            view=PollView(poll["options"]),
+        )
+        await interaction.followup.send(
+            f"✅ Ton vote : **{discord.utils.escape_markdown(poll['options'][choice])}**", ephemeral=True
+        )
+
+
+async def create_poll(interaction: discord.Interaction, question: str, answers: str):
+    options = list(dict.fromkeys(line.strip() for line in answers.splitlines() if line.strip()))
+    error = None
+    if not question:
+        error = "Il faut une question."
+    elif not 2 <= len(options) <= POLL_MAX_OPTIONS:
+        error = f"Il faut entre 2 et {POLL_MAX_OPTIONS} réponses différentes, une par ligne."
+    elif any(len(o) > 100 for o in options):
+        error = "Chaque réponse doit faire 100 caractères maximum."
+    if error:
+        # On rend le texte saisi pour éviter d'avoir à tout retaper.
+        await interaction.response.send_message(f"{error}\n```\n{answers[:1500]}\n```", ephemeral=True)
+        return
+    await interaction.response.defer(thinking=True)
+    message = await interaction.followup.send(
+        embed=poll_embed(question, options, {}), view=PollView(options), wait=True
+    )
+    db_rows(
+        "INSERT INTO polls (message_id, question, options) VALUES (%s, %s, %s)",
+        (message.id, question, json.dumps(options)),
+    )
+
+
+@bot.tree.command(name="sondage", description="Créer un sondage anonyme")
+@app_commands.guild_only()
+async def poll_command(interaction: discord.Interaction):
+    fields = [
+        discord.ui.TextInput(label="Question", max_length=250),
+        discord.ui.TextInput(
+            label="Réponses (une par ligne, 2 à 10)", style=discord.TextStyle.paragraph,
+            placeholder="Oui\nNon\nPeut-être", max_length=1100,
+        ),
+    ]
+    await interaction.response.send_modal(WizardModal("Nouveau sondage", fields, create_poll))
+
+
 @bot.event
 async def on_ready():
     init_db()
@@ -2781,6 +2896,7 @@ async def on_ready():
         _persistent_views_registered = True
         bot.add_view(WelcomeStickerView())
         bot.add_view(RolePanelView())
+        bot.add_view(PollView())
         bot.add_view(LinkPanelView())
 
 
