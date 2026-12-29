@@ -8,22 +8,16 @@ un autocollant (choisi au hasard parmi ceux configurés par un admin) est
 envoyé dans un nouveau message qui mentionne le nouveau membre.
 
 Commandes slash (/) :
-    /bienvenue salon             -> définit le salon où poster les messages de bienvenue
-    /bienvenue message           -> personnalise le texte (utilise {membre} et {serveur})
-    /bienvenue sticker-ajouter   -> ajoute un autocollant du serveur au tirage
-    /bienvenue sticker-retirer   -> retire un autocollant du tirage
-    /bienvenue apercu            -> prévisualise la configuration actuelle
+    /bienvenue config   -> option : salon, message, draftbot, sticker-ajouter, sticker-retirer
+    /bienvenue apercu   -> prévisualise la configuration actuelle
 
 Annonce du Cinédimanche (jour et heure au choix, heure de Paris ; dimanche 12h par défaut) :
-    /cine salon                  -> salon de l'annonce + jour et heure (optionnels)
-    /cine film                   -> définit le film prévu ce soir
-    /cine voir                   -> affiche le film prévu et la configuration
-    /cine effacer                -> efface le film prévu
-    /cine annoncer               -> envoie l'annonce tout de suite (test)
+    /cine config        -> option : salon, film, effacer, annoncer
+    /cine voir          -> affiche le film prévu et la configuration
 
 Boîte à idées de streams (anonyme) :
-    /idees salon                 -> salon où écrire les idées + forum où les publier
-                                    (sans rien : désactive la boîte à idées)
+    /idees config       -> salon où écrire les idées + forum où les publier
+                           (sans rien : désactive la boîte à idées)
 Chaque message écrit dans le salon est supprimé, puis republié par le bot dans
 le forum (un post par idée) avec les réactions ✅ et ❌.
 
@@ -70,7 +64,7 @@ EMBED_COLOR = 0x5865F2  # blurple
 
 DEFAULT_WELCOME_TEMPLATE = "Bienvenue {membre} sur **{serveur}** ! 🎉"
 
-# Annonce du Cinédimanche : le jour et l'heure se règlent avec /cine salon
+# Annonce du Cinédimanche : le jour et l'heure se règlent avec /cine config salon
 # (heure de Paris). Par défaut : dimanche 12h00. Si le bot était éteint ou en
 # veille à l'heure pile, l'annonce part dès son retour, pendant CINE_WINDOW_HOURS.
 PARIS = ZoneInfo("Europe/Paris")
@@ -672,7 +666,7 @@ welcome_group = app_commands.Group(
 
 
 async def welcome_sticker_autocomplete(interaction: discord.Interaction, current: str):
-    """Liste les autocollants existants du serveur (pour /bienvenue sticker-ajouter)."""
+    """Liste les autocollants existants du serveur (pour /bienvenue config sticker-ajouter)."""
     if interaction.guild is None:
         return []
     choices = []
@@ -683,7 +677,7 @@ async def welcome_sticker_autocomplete(interaction: discord.Interaction, current
 
 
 async def configured_welcome_sticker_autocomplete(interaction: discord.Interaction, current: str):
-    """Liste les autocollants déjà configurés pour la bienvenue (pour /bienvenue sticker-retirer)."""
+    """Liste les autocollants déjà configurés pour la bienvenue (pour /bienvenue config sticker-retirer)."""
     if interaction.guild_id is None:
         return []
     choices = []
@@ -693,8 +687,6 @@ async def configured_welcome_sticker_autocomplete(interaction: discord.Interacti
     return choices[:25]
 
 
-@welcome_group.command(name="salon", description="Définir le salon où poster les messages de bienvenue")
-@app_commands.describe(salon="Le salon textuel à utiliser (laisse vide pour désactiver)")
 async def bienvenue_salon(interaction: discord.Interaction, salon: discord.TextChannel = None):
     if interaction.guild is None:
         await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
@@ -714,8 +706,6 @@ async def bienvenue_salon(interaction: discord.Interaction, salon: discord.TextC
         await interaction.followup.send("Système de bienvenue désactivé.", ephemeral=True)
 
 
-@welcome_group.command(name="message", description="Personnaliser le texte du message de bienvenue")
-@app_commands.describe(texte="Utilise {membre} pour la mention et {serveur} pour le nom du serveur")
 async def bienvenue_message(interaction: discord.Interaction, texte: str):
     if interaction.guild is None:
         await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
@@ -737,14 +727,6 @@ async def bienvenue_message(interaction: discord.Interaction, texte: str):
     await interaction.followup.send(f"Message mis à jour ✅\n\nAperçu : {exemple}", ephemeral=True)
 
 
-@welcome_group.command(
-    name="draftbot",
-    description="Se caler sur les messages de bienvenue d'un autre bot (ex: DraftBot) comme filet de sécurité",
-)
-@app_commands.describe(
-    bot="Le bot dont les messages de bienvenue doivent aussi déclencher le nôtre (laisse vide pour désactiver)",
-    salon="Le salon où CE bot poste ses messages de bienvenue (peut être différent de celui réglé avec /bienvenue salon)",
-)
 async def bienvenue_draftbot(
     interaction: discord.Interaction,
     bot: discord.User = None,
@@ -785,9 +767,6 @@ async def bienvenue_draftbot(
         await interaction.followup.send("Filet de sécurité désactivé.", ephemeral=True)
 
 
-@welcome_group.command(name="sticker-ajouter", description="Ajouter un autocollant du serveur au tirage de bienvenue")
-@app_commands.describe(sticker="L'autocollant du serveur à ajouter")
-@app_commands.autocomplete(sticker=welcome_sticker_autocomplete)
 async def bienvenue_sticker_ajouter(interaction: discord.Interaction, sticker: str):
     if interaction.guild is None:
         await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
@@ -814,9 +793,6 @@ async def bienvenue_sticker_ajouter(interaction: discord.Interaction, sticker: s
     )
 
 
-@welcome_group.command(name="sticker-retirer", description="Retirer un autocollant du tirage de bienvenue")
-@app_commands.describe(sticker="L'autocollant à retirer du tirage")
-@app_commands.autocomplete(sticker=configured_welcome_sticker_autocomplete)
 async def bienvenue_sticker_retirer(interaction: discord.Interaction, sticker: str):
     if interaction.guild is None:
         await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
@@ -833,6 +809,83 @@ async def bienvenue_sticker_retirer(interaction: discord.Interaction, sticker: s
         await interaction.followup.send("Autocollant retiré du tirage de bienvenue ✅", ephemeral=True)
     else:
         await interaction.followup.send("Cet autocollant n'était pas dans le tirage.", ephemeral=True)
+
+
+async def refuse_extra_params(interaction: discord.Interaction, option: str, allowed: tuple, params: dict) -> bool:
+    """Refuse les paramètres sans rapport avec l'option choisie (sinon une erreur
+    de saisie pourrait désactiver une fonction sans le vouloir)."""
+    extra = [name for name, value in params.items() if value is not None and name not in allowed]
+    if not extra:
+        return False
+    await interaction.response.send_message(
+        f"L'option `{option}` n'utilise pas : {', '.join(f'`{n}`' for n in extra)}. Rien n'a été modifié.",
+        ephemeral=True,
+    )
+    return True
+
+
+WELCOME_PARAMS = {
+    "salon": ("salon",),
+    "message": ("texte",),
+    "draftbot": ("bot", "salon"),
+    "sticker-ajouter": ("sticker",),
+    "sticker-retirer": ("sticker",),
+}
+
+
+async def welcome_config_sticker_autocomplete(interaction: discord.Interaction, current: str):
+    """La liste d'autocollants proposée dépend de l'option choisie."""
+    option = getattr(interaction.namespace, "option", None)
+    if option == "sticker-ajouter":
+        return await welcome_sticker_autocomplete(interaction, current)
+    if option == "sticker-retirer":
+        return await configured_welcome_sticker_autocomplete(interaction, current)
+    return []
+
+
+@welcome_group.command(name="config", description="Configurer la bienvenue")
+@app_commands.describe(
+    option="Ce que tu veux configurer",
+    salon="Pour « salon » (vide : désactive) ou « draftbot »",
+    texte="Pour « message » : utilise {membre} et {serveur}",
+    bot="Pour « draftbot » (vide : désactive)",
+    sticker="Pour « sticker-ajouter » ou « sticker-retirer »",
+)
+@app_commands.choices(option=[app_commands.Choice(name=n, value=n) for n in WELCOME_PARAMS])
+@app_commands.autocomplete(sticker=welcome_config_sticker_autocomplete)
+async def bienvenue_config(
+    interaction: discord.Interaction,
+    option: app_commands.Choice[str],
+    salon: discord.TextChannel = None,
+    texte: str = None,
+    bot: discord.User = None,
+    sticker: str = None,
+):
+    action = option.value
+    params = {"salon": salon, "texte": texte, "bot": bot, "sticker": sticker}
+    if await refuse_extra_params(interaction, action, WELCOME_PARAMS[action], params):
+        return
+    required = {"message": "texte", "sticker-ajouter": "sticker", "sticker-retirer": "sticker"}.get(action)
+    if required and params[required] is None:
+        await interaction.response.send_message(f"Remplis le paramètre `{required}`.", ephemeral=True)
+        return
+    if sticker is not None and not sticker.isdigit():
+        await interaction.response.send_message("Choisis un autocollant dans la liste proposée.", ephemeral=True)
+        return
+
+    if action == "salon":
+        await bienvenue_salon(interaction, salon)
+    elif action == "message":
+        await bienvenue_message(interaction, texte)
+    elif action == "draftbot":
+        if bot is None and salon is not None:
+            await interaction.response.send_message("Précise aussi le paramètre `bot`.", ephemeral=True)
+            return
+        await bienvenue_draftbot(interaction, bot, salon)
+    elif action == "sticker-ajouter":
+        await bienvenue_sticker_ajouter(interaction, sticker)
+    else:
+        await bienvenue_sticker_retirer(interaction, sticker)
 
 
 @welcome_group.command(name="apercu", description="Prévisualiser le message de bienvenue actuel")
@@ -946,7 +999,7 @@ _cine_failed: set = set()
 @tasks.loop(minutes=1)
 async def cine_announce_loop():
     """Vérifie chaque minute si un serveur est dans sa fenêtre d'annonce (jour et heure
-    choisis avec /cine salon, heure de Paris). Hors fenêtre, aucune requête à la base."""
+    choisis avec /cine config salon, heure de Paris). Hors fenêtre, aucune requête à la base."""
     try:
         now = datetime.now(PARIS)
         slot_dates = {}
@@ -1053,13 +1106,6 @@ def parse_heure(texte: str) -> tuple[int, int] | None:
     return hour, minute
 
 
-@cine_group.command(name="salon", description="Définir le salon de l'annonce, ainsi que le jour et l'heure")
-@app_commands.describe(
-    salon="Le salon des annonces (laisse tout vide pour désactiver l'annonce)",
-    jour="Jour de l'annonce (par défaut : dimanche)",
-    heure="Heure de l'annonce, heure de Paris : 12h, 18h30, 20:15... (par défaut : 12h)",
-)
-@app_commands.choices(jour=[app_commands.Choice(name=j.capitalize(), value=i) for i, j in enumerate(JOURS)])
 async def cine_salon(
     interaction: discord.Interaction,
     salon: discord.TextChannel = None,
@@ -1106,7 +1152,7 @@ async def cine_salon(
     if not cfg.get("channel_id"):
         await interaction.followup.send(
             f"Planning enregistré : {format_cine_schedule(cfg)}.\n"
-            "⚠️ Aucun salon défini : relance `/cine salon` avec le paramètre `salon`.",
+            "⚠️ Aucun salon défini : relance `/cine config salon` avec le paramètre `salon`.",
             ephemeral=True,
         )
         return
@@ -1116,12 +1162,6 @@ async def cine_salon(
     )
 
 
-@cine_group.command(name="film", description="Définir le film prévu (annoncé à l'heure réglée avec /cine salon)")
-@app_commands.describe(
-    titre="Titre du film (tu peux ajouter l'année : Alien (1979))",
-    propose_par="Pseudo du viewer qui l'a proposé",
-    numero="Numéro du Cinédimanche",
-)
 async def cine_film(
     interaction: discord.Interaction,
     titre: app_commands.Range[str, 1, 100],
@@ -1133,8 +1173,59 @@ async def cine_film(
     await interaction.response.defer(ephemeral=True)
     set_cine(interaction.guild_id, film=titre.strip(), film_by=propose_par, film_num=numero, film_poster=None)
     cfg = get_cine_config(interaction.guild_id)
-    suite = "" if cfg and cfg.get("channel_id") else "\n⚠️ Aucun salon défini : utilise `/cine salon`."
+    suite = "" if cfg and cfg.get("channel_id") else "\n⚠️ Aucun salon défini : utilise `/cine config salon`."
     await interaction.followup.send(f"Film enregistré : **{titre.strip()}** ✅{suite}", ephemeral=True)
+
+
+CINE_PARAMS = {
+    "salon": ("salon", "jour", "heure"),
+    "film": ("titre", "propose_par", "numero"),
+    "effacer": (),
+    "annoncer": (),
+}
+
+
+@cine_group.command(name="config", description="Configurer le Cinédimanche")
+@app_commands.describe(
+    option="Ce que tu veux faire",
+    salon="Pour « salon » : salon des annonces (salon, jour, heure vides : désactive)",
+    jour="Pour « salon » : jour de l'annonce (par défaut : dimanche)",
+    heure="Pour « salon » : heure de Paris, ex. 12h ou 18h30",
+    titre="Pour « film » : titre du film, ex. Alien (1979)",
+    propose_par="Pour « film » : pseudo de la personne qui l'a proposé",
+    numero="Pour « film » : numéro du Cinédimanche",
+)
+@app_commands.choices(
+    option=[app_commands.Choice(name=n, value=n) for n in CINE_PARAMS],
+    jour=[app_commands.Choice(name=j.capitalize(), value=i) for i, j in enumerate(JOURS)],
+)
+async def cine_config_command(
+    interaction: discord.Interaction,
+    option: app_commands.Choice[str],
+    salon: discord.TextChannel = None,
+    jour: app_commands.Choice[int] = None,
+    heure: str = None,
+    titre: app_commands.Range[str, 1, 100] = None,
+    propose_par: app_commands.Range[str, 1, 40] = None,
+    numero: app_commands.Range[int, 1, 9999] = None,
+):
+    action = option.value
+    params = {"salon": salon, "jour": jour, "heure": heure,
+              "titre": titre, "propose_par": propose_par, "numero": numero}
+    if await refuse_extra_params(interaction, action, CINE_PARAMS[action], params):
+        return
+
+    if action == "salon":
+        await cine_salon(interaction, salon, jour, heure)
+    elif action == "film":
+        if titre is None:
+            await interaction.response.send_message("Remplis le paramètre `titre`.", ephemeral=True)
+            return
+        await cine_film(interaction, titre, propose_par, numero)
+    elif action == "effacer":
+        await cine_effacer(interaction)
+    else:
+        await cine_annoncer(interaction)
 
 
 @cine_group.command(name="voir", description="Voir le film prévu et la configuration de l'annonce")
@@ -1173,7 +1264,6 @@ async def cine_voir(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@cine_group.command(name="effacer", description="Effacer le film prévu")
 async def cine_effacer(interaction: discord.Interaction):
     if not await _require_cine_admin(interaction):
         return
@@ -1182,17 +1272,16 @@ async def cine_effacer(interaction: discord.Interaction):
     await interaction.followup.send("Film prévu effacé.", ephemeral=True)
 
 
-@cine_group.command(name="annoncer", description="Envoyer l'annonce tout de suite (test)")
 async def cine_annoncer(interaction: discord.Interaction):
     if not await _require_cine_admin(interaction):
         return
     await interaction.response.defer(ephemeral=True)
     cfg = get_cine_config(interaction.guild_id)
     if not cfg or not cfg.get("channel_id"):
-        await interaction.followup.send("Aucun salon défini : utilise d'abord `/cine salon`.", ephemeral=True)
+        await interaction.followup.send("Aucun salon défini : utilise d'abord `/cine config salon`.", ephemeral=True)
         return
     if not cfg.get("film"):
-        await interaction.followup.send("Aucun film défini : utilise d'abord `/cine film`.", ephemeral=True)
+        await interaction.followup.send("Aucun film défini : utilise d'abord `/cine config film`.", ephemeral=True)
         return
     ok = await send_cine_announcement(cfg)
     await interaction.followup.send(
@@ -1301,12 +1390,12 @@ async def catch_up_ideas():
 idees_group = app_commands.Group(name="idees", description="Boîte à idées de streams")
 
 
-@idees_group.command(name="salon", description="Configurer la boîte à idées (sans rien : la désactiver)")
+@idees_group.command(name="config", description="Configurer la boîte à idées (sans rien : la désactiver)")
 @app_commands.describe(
     salon="Le salon textuel où écrire les idées (chaque message y sera supprimé)",
     forum="Le forum où le bot publie les idées",
 )
-async def idees_salon(
+async def idees_config(
     interaction: discord.Interaction,
     salon: discord.TextChannel = None,
     forum: discord.ForumChannel = None,
