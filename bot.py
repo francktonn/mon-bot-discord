@@ -8,9 +8,11 @@ Quand un nouveau membre rejoint le serveur :
   2. un message avec le bouton "🎉 Bienvenue fami" est posté dans le général :
      chaque personne peut cliquer une fois pour envoyer un autocollant (tiré au
      hasard parmi ceux configurés) qui mentionne le nouveau membre.
+Quand un membre quitte le serveur, une carte « Au revoir » est postée dans le
+salon des départs (s'il est configuré).
 
 Commandes slash (/) :
-    /bienvenue config   -> option : carte-salon, carte-texte, salon (général), message, draftbot, sticker-ajouter, sticker-retirer
+    /bienvenue config   -> option : carte-salon, carte-texte, depart-salon, depart-texte, salon (général), message, draftbot, sticker-ajouter, sticker-retirer
     /bienvenue apercu   -> prévisualise la configuration actuelle
 
 Annonce du Cinédimanche (jour et heure au choix, heure de Paris ; dimanche 12h par défaut) :
@@ -75,6 +77,9 @@ DEFAULT_WELCOME_TEMPLATE = "Bienvenue {membre} sur **{serveur}** ! 🎉"
 DEFAULT_CARD_TEMPLATE = "Dis bonjour à **{pseudo}**, qui vient d'arriver ! 👋"
 CARD_TITLE = "✨ La famille s'agrandit !"
 CARD_COLOR = 0x9B5CF6  # barre violette à gauche de l'embed
+DEFAULT_LEAVE_TEMPLATE = "**{pseudo}** vient de quitter le serveur."
+LEAVE_TITLE = "👋 Un membre nous quitte"
+LEAVE_COLOR = 0xE5484D  # barre rouge pour les départs
 CARD_BACKGROUND = (35, 36, 40)  # fond uni, utilisé sans image « fond.png »
 CARD_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Montserrat-Bold.ttf")
 
@@ -177,6 +182,8 @@ def init_db():
         )
         cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS card_channel_id BIGINT")
         cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS card_message TEXT")
+        cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS leave_channel_id BIGINT")
+        cur.execute("ALTER TABLE welcome_config ADD COLUMN IF NOT EXISTS leave_message TEXT")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS film_poster TEXT")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_day INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_hour INTEGER")
@@ -284,6 +291,28 @@ def set_card_message(guild_id: int, template: str):
             """
             INSERT INTO welcome_config (guild_id, card_message) VALUES (%s, %s)
             ON CONFLICT (guild_id) DO UPDATE SET card_message = EXCLUDED.card_message
+            """,
+            (guild_id, template),
+        )
+
+
+def set_leave_channel(guild_id: int, channel_id: int | None):
+    with get_db() as db, db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO welcome_config (guild_id, leave_channel_id) VALUES (%s, %s)
+            ON CONFLICT (guild_id) DO UPDATE SET leave_channel_id = EXCLUDED.leave_channel_id
+            """,
+            (guild_id, channel_id),
+        )
+
+
+def set_leave_message(guild_id: int, template: str):
+    with get_db() as db, db.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO welcome_config (guild_id, leave_message) VALUES (%s, %s)
+            ON CONFLICT (guild_id) DO UPDATE SET leave_message = EXCLUDED.leave_message
             """,
             (guild_id, template),
         )
@@ -629,7 +658,7 @@ def _card_background(width: int, height: int):
     return Image.new("RGBA", (width, height), CARD_BACKGROUND)
 
 
-def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> io.BytesIO:
+def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str, leaving: bool = False) -> io.BytesIO:
     """Dessine l'image : fond (image ou uni), photo de profil au centre, texte dessous."""
     width, height, size = 1000, 500, 210
 
@@ -664,9 +693,9 @@ def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> i
         draw.text((width // 2, y), text, font=font, fill=color, anchor="mm",
                   stroke_width=max(3, font_size // 12), stroke_fill=(0, 0, 0))
 
-    line("B I E N V E N U E", "", 294, 34, (255, 255, 255))
+    line("A U   R E V O I R" if leaving else "B I E N V E N U E", "", 294, 34, (255, 255, 255))
     line(pseudo, "nouveau membre", 356, 68, (255, 255, 255))
-    line(f"Tu fais maintenant partie de {server_name}", "", 422, 32, (255, 255, 255))
+    line(f"a quitté {server_name}" if leaving else f"Tu fais maintenant partie de {server_name}", "", 422, 32, (255, 255, 255))
 
     output = io.BytesIO()
     card.convert("RGB").save(output, "PNG")
@@ -674,19 +703,25 @@ def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> i
     return output
 
 
-def fill_card_template(template: str, member: discord.Member) -> str:
+def fill_card_template(template: str, member: discord.abc.User, guild: discord.Guild) -> str:
     return (
         template.replace("{pseudo}", discord.utils.escape_markdown(member.display_name))
         .replace("{membre}", member.mention)
-        .replace("{serveur}", member.guild.name)
+        .replace("{serveur}", guild.name)
     )
 
 
-async def build_welcome_card(member: discord.Member, template: str) -> tuple[discord.Embed, discord.File | None]:
-    embed = discord.Embed(title=CARD_TITLE, description=fill_card_template(template, member), color=CARD_COLOR)
+async def build_welcome_card(
+    member: discord.abc.User, guild: discord.Guild, template: str, leaving: bool = False
+) -> tuple[discord.Embed, discord.File | None]:
+    embed = discord.Embed(
+        title=LEAVE_TITLE if leaving else CARD_TITLE,
+        description=fill_card_template(template, member, guild),
+        color=LEAVE_COLOR if leaving else CARD_COLOR,
+    )
     try:
         avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-        image = await asyncio.to_thread(render_welcome_card, avatar, member.display_name, member.guild.name)
+        image = await asyncio.to_thread(render_welcome_card, avatar, member.display_name, guild.name, leaving)
     except Exception:
         # Sans image, on garde quand même la photo de profil en vignette.
         traceback.print_exc()
@@ -697,7 +732,7 @@ async def build_welcome_card(member: discord.Member, template: str) -> tuple[dis
 
 
 async def send_welcome_card(member: discord.Member, channel, template: str):
-    embed, file = await build_welcome_card(member, template)
+    embed, file = await build_welcome_card(member, member.guild, template)
     extra = {"file": file} if file else {}
     try:
         await channel.send(content=member.mention, embed=embed, **extra)
@@ -766,12 +801,33 @@ async def on_member_join(member: discord.Member):
     await send_welcome_message(member)
 
 
+async def send_leave_card(guild: discord.Guild, user: discord.abc.User):
+    """Carte « Au revoir » dans le salon des départs, s'il est configuré."""
+    config = get_welcome_config(guild.id)
+    channel_id = config.get("leave_channel_id") if config else None
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        return
+    template = config.get("leave_message") or DEFAULT_LEAVE_TEMPLATE
+    embed, file = await build_welcome_card(user, guild, template, leaving=True)
+    extra = {"file": file} if file else {}
+    try:
+        await channel.send(embed=embed, **extra)
+        print(f"[départ] Carte envoyée dans #{channel.name} pour {user}.")
+    except discord.HTTPException as e:
+        print(f"[départ] Carte non envoyée dans #{channel.name} : {e!r}")
+
+
+# Version « raw » : elle se déclenche même si le membre n'était plus en cache
+# (par exemple arrivé pendant que le bot était éteint).
 @bot.event
-async def on_member_remove(member: discord.Member):
-    # On oublie ce membre : s'il revient plus tard (leave + rejoin), ce sera
-    # traité comme une nouvelle arrivée normale (par on_member_join ou par
-    # le message de DraftBot, voir on_message ci-dessous).
-    forget_member(member.guild.id, member.id)
+async def on_raw_member_remove(payload: discord.RawMemberRemoveEvent):
+    # On oublie ce membre : s'il revient plus tard, ce sera une nouvelle arrivée.
+    forget_member(payload.guild_id, payload.user.id)
+
+    guild = bot.get_guild(payload.guild_id)
+    if guild is not None and not payload.user.bot:
+        await send_leave_card(guild, payload.user)
 
 
 @bot.event
@@ -871,6 +927,31 @@ async def bienvenue_carte_texte(interaction: discord.Interaction, texte: str):
     await interaction.response.defer(ephemeral=True)
     set_card_message(interaction.guild_id, texte)
     await interaction.followup.send("Texte de la carte mis à jour ✅ (vérifie avec `/bienvenue apercu`)", ephemeral=True)
+
+
+async def bienvenue_depart_salon(interaction: discord.Interaction, salon: discord.TextChannel = None):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "Il te faut la permission \"Gérer le serveur\" pour configurer les départs.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    set_leave_channel(interaction.guild_id, salon.id if salon else None)
+    texte = f"Les départs seront annoncés dans {salon.mention} ✅" if salon else "Annonce des départs désactivée."
+    await interaction.followup.send(texte, ephemeral=True)
+
+
+async def bienvenue_depart_texte(interaction: discord.Interaction, texte: str):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "Il te faut la permission \"Gérer le serveur\" pour configurer les départs.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    set_leave_message(interaction.guild_id, texte)
+    await interaction.followup.send("Texte du départ mis à jour ✅ (vérifie avec `/bienvenue apercu`)", ephemeral=True)
 
 
 async def bienvenue_message(interaction: discord.Interaction, texte: str):
@@ -1110,6 +1191,23 @@ async def bienvenue_config(interaction: discord.Interaction):
                 max_length=1500,
             )
             await i.response.send_modal(WizardModal("Texte de la carte", [field], bienvenue_carte_texte))
+        elif option == "depart-salon":
+            async def pick_leave(i2, channel):
+                await finish(i2, view, bienvenue_depart_salon, channel)
+
+            async def disable_leave(i2):
+                await finish(i2, view, bienvenue_depart_salon, None)
+            add_channel_select(view, "Salon des départs", pick_leave)
+            add_button(view, "Désactiver", disable_leave, discord.ButtonStyle.danger)
+            await show_step(i, "Dans quel salon annoncer les départs ?", view)
+        elif option == "depart-texte":
+            field = discord.ui.TextInput(
+                label="Texte ({pseudo}, {membre}, {serveur})",
+                style=discord.TextStyle.paragraph,
+                default=(config.get("leave_message") or DEFAULT_LEAVE_TEMPLATE)[:1500],
+                max_length=1500,
+            )
+            await i.response.send_modal(WizardModal("Texte du départ", [field], bienvenue_depart_texte))
         elif option == "salon":
             async def pick(i2, channel):
                 await finish(i2, view, bienvenue_salon, channel)
@@ -1157,6 +1255,8 @@ async def bienvenue_config(interaction: discord.Interaction):
     await interaction.followup.send("Configuration de la bienvenue :", view=menu({
         "carte-salon": "Carte : choisir le salon de bienvenue",
         "carte-texte": "Carte : modifier le texte",
+        "depart-salon": "Départs : choisir le salon",
+        "depart-texte": "Départs : modifier le texte",
         "salon": "Bouton : choisir le salon général",
         "message": "Bouton : modifier le message",
         "draftbot": "Suivre un autre bot (DraftBot)",
@@ -1189,16 +1289,25 @@ async def bienvenue_apercu(interaction: discord.Interaction):
 
     card_id = card_channel_of(config)
     card_template = (config.get("card_message") if config else None) or DEFAULT_CARD_TEMPLATE
-    card_embed, card_file = await build_welcome_card(interaction.user, card_template)
+    card_embed, card_file = await build_welcome_card(interaction.user, interaction.guild, card_template)
+
+    leave_id = config.get("leave_channel_id") if config else None
+    leave_template = (config.get("leave_message") if config else None) or DEFAULT_LEAVE_TEMPLATE
+    leave_embed, leave_file = await build_welcome_card(
+        interaction.user, interaction.guild, leave_template, leaving=True
+    )
 
     embed = discord.Embed(title="Aperçu du message du général", description=exemple, color=EMBED_COLOR)
     embed.add_field(name="Salon général (bouton)", value=salon_txt, inline=False)
     embed.add_field(name="Salon de la carte", value=f"<#{card_id}>" if card_id else "*non configuré*", inline=False)
+    embed.add_field(name="Salon des départs", value=f"<#{leave_id}>" if leave_id else "*désactivé*", inline=False)
     embed.add_field(name="Autocollants dans le tirage", value=stickers_txt, inline=False)
     embed.add_field(name="Filet de sécurité (bot de référence)", value=draftbot_txt, inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
     extra = {"file": card_file} if card_file else {}
     await interaction.followup.send(embed=card_embed, ephemeral=True, **extra)
+    extra = {"file": leave_file} if leave_file else {}
+    await interaction.followup.send(embed=leave_embed, ephemeral=True, **extra)
 
 
 bot.tree.add_command(welcome_group)
