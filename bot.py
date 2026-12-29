@@ -53,7 +53,7 @@ import psycopg2.extras
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from aiohttp import web  # (aiohttp est aussi importé en entier ci-dessus pour TMDB)
 
 load_dotenv()
@@ -75,6 +75,7 @@ DEFAULT_WELCOME_TEMPLATE = "Bienvenue {membre} sur **{serveur}** ! 🎉"
 DEFAULT_CARD_TEMPLATE = "Dis bonjour à **{pseudo}**, qui vient d'arriver ! 👋"
 CARD_TITLE = "✨ La famille s'agrandit !"
 CARD_COLOR = 0x9B5CF6  # barre violette à gauche de l'embed
+CARD_BACKGROUND = (35, 36, 40)  # fond uni, utilisé sans image « fond.png »
 CARD_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Montserrat-Bold.ttf")
 
 # Annonce du Cinédimanche : le jour et l'heure se règlent avec /cine config
@@ -613,21 +614,26 @@ def _card_font(size: int):
         return ImageFont.load_default(size=size)
 
 
+def _card_background(width: int, height: int):
+    """Ton image « fond.png » ou « fond.jpg » (à côté de bot.py) si elle existe,
+    recadrée au bon format ; sinon un fond uni."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    for filename in ("fond.png", "fond.jpg"):
+        try:
+            with Image.open(os.path.join(folder, filename)) as image:
+                return ImageOps.fit(image.convert("RGBA"), (width, height), Image.LANCZOS)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            traceback.print_exc()
+    return Image.new("RGBA", (width, height), CARD_BACKGROUND)
+
+
 def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> io.BytesIO:
-    """Dessine l'image : fond dégradé violet, photo de profil au centre, texte dessous."""
+    """Dessine l'image : fond (image ou uni), photo de profil au centre, texte dessous."""
     width, height, size = 1000, 500, 210
 
-    # Dégradé diagonal : un petit carré de 2x2 pixels agrandi.
-    corners = Image.new("RGB", (2, 2))
-    corners.putdata([(24, 18, 56), (62, 32, 112), (58, 28, 104), (128, 52, 140)])
-    card = corners.resize((width, height), Image.BILINEAR).convert("RGBA")
-
-    # Halos discrets dans les coins.
-    halos = Image.new("RGBA", card.size, (0, 0, 0, 0))
-    halo_draw = ImageDraw.Draw(halos)
-    for x, y, r in ((60, 40, 170), (940, 460, 210), (880, 70, 60), (130, 430, 40)):
-        halo_draw.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 16))
-    card.alpha_composite(halos)
+    card = _card_background(width, height)
 
     def disc(diameter: int):
         # Masque dessiné en grand puis réduit, pour un cercle aux bords lisses.
@@ -649,16 +655,18 @@ def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> i
         # La police ne sait pas dessiner les emojis : on les retire.
         text = "".join(c for c in text if ord(c) < 0x2500).strip() or fallback
         font = _card_font(font_size)
-        while draw.textlength(text, font=font) > width - 80 and font_size > 24:
+        while draw.textlength(text, font=font) > width - 90 and font_size > 24:
             font_size -= 2
             font = _card_font(font_size)
-        while draw.textlength(text, font=font) > width - 80 and len(text) > 2:
+        while draw.textlength(text, font=font) > width - 90 and len(text) > 2:
             text = text[:-2] + "…"
-        draw.text((width // 2, y), text, font=font, fill=color, anchor="mm")
+        # Contour noir, proportionnel à la taille du texte.
+        draw.text((width // 2, y), text, font=font, fill=color, anchor="mm",
+                  stroke_width=max(3, font_size // 12), stroke_fill=(0, 0, 0))
 
-    line("B I E N V E N U E", "", 305, 30, (233, 196, 255))
-    line(pseudo, "nouveau membre", 372, 68, (255, 255, 255))
-    line(f"Tu fais maintenant partie de {server_name}", "", 446, 30, (214, 205, 240))
+    line("B I E N V E N U E", "", 294, 34, (255, 255, 255))
+    line(pseudo, "nouveau membre", 356, 68, (255, 255, 255))
+    line(f"Tu fais maintenant partie de {server_name}", "", 422, 32, (255, 255, 255))
 
     output = io.BytesIO()
     card.convert("RGB").save(output, "PNG")
