@@ -25,9 +25,6 @@ Boîte à idées de streams (anonyme) :
 Chaque message écrit dans le salon est supprimé, puis republié par le bot dans
 le forum (un post par idée) avec les réactions ✅ et ❌.
 
-Logs des messages supprimés et modifiés :
-    /logs config        -> choisir le salon des logs, ou les désactiver
-
 Les données sont stockées dans une base PostgreSQL externe (Neon, Supabase, ou
 tout autre Postgres compatible), configurée via la variable d'environnement
 DATABASE_URL. Contrairement à un fichier SQLite local, cette base survit aux
@@ -188,9 +185,6 @@ def init_db():
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_day INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_hour INTEGER")
         cur.execute("ALTER TABLE cine_config ADD COLUMN IF NOT EXISTS announce_minute INTEGER")
-        cur.execute(
-            "CREATE TABLE IF NOT EXISTS log_config (guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL)"
-        )
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS idea_config (
@@ -510,7 +504,7 @@ intents.members = True
 # À activer AUSSI sur le portail développeur (onglet Bot → Message Content
 # Intent), sinon le bot refuse de démarrer (PrivilegedIntentsRequired).
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents, max_messages=5000)
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Messages de bienvenue avec bouton actif : {message_id: {"guild_id": int, "channel_id": int,
 # "member_mention": str, "clicked_by": set[int]}}
@@ -1908,214 +1902,6 @@ async def idees_config(interaction: discord.Interaction):
 bot.tree.add_command(idees_group)
 
 
-# ---------------------------------------------------------------------------
-# Logs des messages supprimés et modifiés
-# ---------------------------------------------------------------------------
-# Le texte d'un message n'est connu que s'il est encore dans la mémoire du bot
-# (messages reçus depuis son démarrage). Rien n'est enregistré en base, sauf le
-# salon des logs. Le salon de la boîte à idées est exclu (anonymat).
-
-LOG_CONFIGS: dict[int, int] = {}  # {guild_id: channel_id}
-
-# Discord regroupe les suppressions répétées dans une même entrée d'audit dont le
-# compteur augmente : on retient le dernier compteur vu pour chaque entrée.
-_audit_counts: dict[int, int] = {}
-_audit_lock = asyncio.Lock()
-
-
-def load_log_configs():
-    with get_db() as db, db.cursor() as cur:
-        cur.execute("SELECT guild_id, channel_id FROM log_config")
-        rows = cur.fetchall()
-    LOG_CONFIGS.clear()
-    LOG_CONFIGS.update(dict(rows))
-
-
-def set_log_channel(guild_id: int, channel_id: int | None):
-    with get_db() as db, db.cursor() as cur:
-        if channel_id is None:
-            cur.execute("DELETE FROM log_config WHERE guild_id = %s", (guild_id,))
-        else:
-            cur.execute(
-                "INSERT INTO log_config (guild_id, channel_id) VALUES (%s, %s) "
-                "ON CONFLICT (guild_id) DO UPDATE SET channel_id = EXCLUDED.channel_id",
-                (guild_id, channel_id),
-            )
-    if channel_id is None:
-        LOG_CONFIGS.pop(guild_id, None)
-    else:
-        LOG_CONFIGS[guild_id] = channel_id
-
-
-def log_target(guild_id: int | None, channel_id: int):
-    """Salon de logs à utiliser, ou None s'il ne faut rien journaliser."""
-    log_id = LOG_CONFIGS.get(guild_id)
-    if log_id is None or channel_id == log_id:
-        return None
-    idea = IDEA_CONFIGS.get(guild_id)
-    if idea and idea["channel_id"] == channel_id:
-        return None
-    return bot.get_channel(log_id)
-
-
-async def prime_audit_counts(guild: discord.Guild):
-    try:
-        async for entry in guild.audit_logs(limit=50, action=discord.AuditLogAction.message_delete):
-            _audit_counts[entry.id] = entry.extra.count
-    except discord.HTTPException:
-        pass
-
-
-async def find_deleter(guild: discord.Guild, author_id: int, channel_id: int) -> str:
-    """Qui a supprimé ? Discord n'écrit rien dans le journal d'audit quand
-    l'auteur supprime lui-même son message : c'est alors une déduction."""
-    await asyncio.sleep(2)  # le journal d'audit arrive avec un léger retard
-    async with _audit_lock:
-        try:
-            async for entry in guild.audit_logs(limit=10, action=discord.AuditLogAction.message_delete):
-                if entry.target.id != author_id or entry.extra.channel.id != channel_id:
-                    continue
-                seen = _audit_counts.get(entry.id)
-                recent = (discord.utils.utcnow() - entry.created_at).total_seconds() < 15
-                _audit_counts[entry.id] = entry.extra.count
-                if (seen is None and recent) or (seen is not None and entry.extra.count > seen):
-                    return f"<@{entry.user.id}> (`{entry.user}`)"
-        except discord.Forbidden:
-            return "Inconnu (il me manque la permission « Voir les logs du serveur »)"
-        except discord.HTTPException:
-            return "Inconnu (journal d'audit indisponible)"
-    return "Probablement l'auteur lui-même"
-
-
-async def send_log(channel, embed: discord.Embed, texts: list):
-    """`texts` : liste de (titre, texte). Les textes trop longs sont aussi joints en fichier."""
-    too_long = False
-    for name, text in texts:
-        text = text or "*(aucun texte)*"
-        if len(text) > 1024:
-            text, too_long = text[:1020] + "…", True
-        embed.add_field(name=name, value=text, inline=False)
-    extra = {}
-    if too_long:
-        full = "\n\n".join(f"--- {name} ---\n{text}" for name, text in texts)
-        extra["file"] = discord.File(io.BytesIO(full.encode()), filename="message.txt")
-    try:
-        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **extra)
-    except discord.HTTPException as e:
-        print(f"[logs] Envoi impossible dans le salon {channel.id} : {e!r}")
-
-
-def person(user) -> str:
-    return f"{user.mention} (`{user}`)"
-
-
-@bot.event
-async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
-    log = log_target(payload.guild_id, payload.channel_id)
-    message = payload.cached_message
-    if log is None or (message and message.author.bot):
-        return
-    embed = discord.Embed(title="🗑️ Message supprimé", color=0xED4245, timestamp=discord.utils.utcnow())
-    embed.add_field(name="Salon", value=f"<#{payload.channel_id}>", inline=False)
-    if message is None:
-        embed.description = "Message trop ancien (ou envoyé avant le démarrage du bot) : auteur et texte inconnus."
-        await send_log(log, embed, [])
-        return
-    embed.add_field(name="Écrit par", value=person(message.author), inline=False)
-    embed.add_field(name="Supprimé par",
-                    value=await find_deleter(message.guild, message.author.id, payload.channel_id), inline=False)
-    texts = [("Message", message.content)]
-    if message.attachments:
-        texts.append(("Pièces jointes", "\n".join(f"{a.filename} : {a.url}" for a in message.attachments)))
-    if message.stickers:
-        texts.append(("Autocollants", ", ".join(x.name for x in message.stickers)))
-    await send_log(log, embed, texts)
-
-
-@bot.event
-async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
-    log = log_target(payload.guild_id, payload.channel_id)
-    if log is None:
-        return
-    embed = discord.Embed(title="🗑️ Suppression en masse", color=0xED4245, timestamp=discord.utils.utcnow())
-    embed.description = f"{len(payload.message_ids)} messages supprimés dans <#{payload.channel_id}>."
-    lines = [f"{m.author} ({m.author.id}) : {m.content}" for m in payload.cached_messages]
-    await send_log(log, embed, [("Messages connus", "\n".join(lines))])
-
-
-@bot.event
-async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
-    log = log_target(payload.guild_id, payload.channel_id)
-    data = payload.data
-    author = data.get("author") or {}
-    # Sans edited_timestamp, c'est Discord qui ajoute un aperçu de lien, par exemple.
-    if log is None or author.get("bot") or not data.get("edited_timestamp") or "content" not in data:
-        return
-    before = payload.cached_message
-    if before and before.content == data["content"]:
-        return
-    embed = discord.Embed(title="✏️ Message modifié", color=0xFEE75C, timestamp=discord.utils.utcnow())
-    link = f"https://discord.com/channels/{payload.guild_id}/{payload.channel_id}/{payload.message_id}"
-    embed.add_field(name="Salon", value=f"<#{payload.channel_id}> ([voir le message]({link}))", inline=False)
-    who = f"<@{author['id']}> (`{author.get('username')}`)" if author else "Inconnu"
-    # Sur Discord, seul l'auteur peut modifier le texte de son message.
-    embed.add_field(name="Écrit et modifié par", value=who, inline=False)
-    old = before.content if before else "*(inconnu : message antérieur au démarrage du bot)*"
-    await send_log(log, embed, [("Avant", old), ("Après", data["content"])])
-
-
-logs_group = app_commands.Group(name="logs", description="Logs des messages")
-
-
-async def logs_apply(interaction: discord.Interaction, salon):
-    await interaction.response.defer(ephemeral=True)
-    if salon is None:
-        set_log_channel(interaction.guild_id, None)
-        await interaction.followup.send("Logs désactivés.", ephemeral=True)
-        return
-    perms = salon.permissions_for(interaction.guild.me)
-    if not (perms.view_channel and perms.send_messages and perms.embed_links and perms.attach_files):
-        await interaction.followup.send(
-            f"Dans {salon.mention}, il me faut : voir le salon, envoyer des messages, "
-            "intégrer des liens et joindre des fichiers.", ephemeral=True
-        )
-        return
-    set_log_channel(interaction.guild_id, salon.id)
-    await prime_audit_counts(interaction.guild)
-    warning = "" if interaction.guild.me.guild_permissions.view_audit_log else (
-        "\n⚠️ Donne-moi la permission « Voir les logs du serveur » pour savoir qui supprime."
-    )
-    await interaction.followup.send(f"Logs activés dans {salon.mention} ✅{warning}", ephemeral=True)
-
-
-@logs_group.command(name="config", description="Configurer les logs pas à pas")
-async def logs_config(interaction: discord.Interaction):
-    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(
-            "Il te faut la permission \"Gérer le serveur\" sur un serveur.", ephemeral=True
-        )
-        return
-
-    async def chosen(i: discord.Interaction, option: str):
-        view = WizardView()
-        if option == "desactiver":
-            await finish(i, view, logs_apply, None)
-            return
-
-        async def pick(i2, salon):
-            await finish(i2, view, logs_apply, salon)
-        add_channel_select(view, "Salon des logs", pick)
-        await show_step(i, "Dans quel salon écrire les logs ? (réserve-le à la modération)", view)
-
-    await interaction.response.send_message("Configuration des logs :", view=menu({
-        "salon": "Choisir le salon des logs",
-        "desactiver": "Désactiver les logs",
-    }, chosen), ephemeral=True)
-
-
-bot.tree.add_command(logs_group)
-
-
 @bot.event
 async def on_ready():
     init_db()
@@ -2133,15 +1919,6 @@ async def on_ready():
         traceback.print_exc()
     if not cine_announce_loop.is_running():
         cine_announce_loop.start()
-
-    # Logs : chargement du salon configuré sur chaque serveur.
-    try:
-        load_log_configs()
-        for guild in bot.guilds:
-            if guild.id in LOG_CONFIGS:
-                await prime_audit_counts(guild)
-    except Exception:
-        traceback.print_exc()
 
     # Boîte à idées : chargement de la configuration puis rattrapage.
     try:
