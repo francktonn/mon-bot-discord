@@ -1932,6 +1932,8 @@ ROLE_PANEL_TEXT = (
     "**Merci de ne pas spammer les choix de rôles pour éviter tout souci !**"
 )
 ROLE_PANEL_COLOR = 0x9B5CF6
+# Image affichée dans le panneau (à placer à côté de bot.py).
+ROLE_PANEL_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roles_banner.jpg")
 # Permissions qu'un rôle en libre-service ne doit jamais donner.
 ROLE_FORBIDDEN_PERMS = (
     "administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages",
@@ -2008,12 +2010,18 @@ def role_refusal(role: discord.Role) -> str | None:
     return None
 
 
-def role_panel_embed(panel: dict) -> discord.Embed:
-    return discord.Embed(
+def role_panel_message(panel: dict) -> tuple[discord.Embed, list[discord.File]]:
+    """L'embed du panneau et son image (liste vide si le fichier manque)."""
+    embed = discord.Embed(
         title=panel.get("title") or ROLE_PANEL_TITLE,
         description=panel.get("body") or ROLE_PANEL_TEXT,
         color=ROLE_PANEL_COLOR,
     )
+    if not os.path.isfile(ROLE_PANEL_IMAGE):
+        print(f"Image du panneau introuvable : {ROLE_PANEL_IMAGE}")
+        return embed, []
+    embed.set_image(url="attachment://roles_banner.jpg")
+    return embed, [discord.File(ROLE_PANEL_IMAGE, filename="roles_banner.jpg")]
 
 
 class RolePanelView(discord.ui.View):
@@ -2092,9 +2100,10 @@ async def refresh_role_panel(guild: discord.Guild) -> bool:
     channel = guild.get_channel(panel.get("channel_id") or 0)
     if channel is None or not panel.get("message_id"):
         return False
+    embed, files = role_panel_message(panel)
     try:
         await channel.get_partial_message(panel["message_id"]).edit(
-            embed=role_panel_embed(panel), view=RolePanelView(get_role_categories(guild.id))
+            embed=embed, attachments=files, view=RolePanelView(get_role_categories(guild.id))
         )
     except discord.HTTPException:
         return False
@@ -2170,9 +2179,10 @@ async def roles_publish(interaction: discord.Interaction, channel: discord.TextC
         return await roles_reply(interaction, "Crée d'abord au moins une catégorie.")
     panel = get_role_panel(interaction.guild_id)
     try:
-        message = await channel.send(embed=role_panel_embed(panel), view=RolePanelView(categories))
+        embed, files = role_panel_message(panel)
+        message = await channel.send(embed=embed, files=files, view=RolePanelView(categories))
     except discord.HTTPException:
-        return await roles_reply(interaction, f"Je ne peux pas écrire dans {channel.mention} (messages et liens intégrés).")
+        return await roles_reply(interaction, f"Je ne peux pas écrire dans {channel.mention} (messages, liens intégrés et fichiers joints).")
     old = interaction.guild.get_channel(panel.get("channel_id") or 0)
     save_role_panel(interaction.guild_id, channel_id=channel.id, message_id=message.id)
     if old and panel.get("message_id"):
