@@ -222,6 +222,9 @@ def init_db():
             "(guild_id BIGINT PRIMARY KEY, channel_id BIGINT, message_id BIGINT, title TEXT, body TEXT)"
         )
         cur.execute("ALTER TABLE link_networks ADD COLUMN IF NOT EXISTS color INTEGER")
+        cur.execute("CREATE TABLE IF NOT EXISTS vocal_config (guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS vocal_temp (channel_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL)")
+
 
 
 
@@ -2596,6 +2599,141 @@ async def link_config(interaction: discord.Interaction):
 bot.tree.add_command(links_group)
 
 
+# ---------------------------------------------------------------------------
+# Salons vocaux temporaires : rejoindre le salon « créateur » ouvre un salon à
+# son pseudo et y déplace le membre. Le salon est supprimé dès qu'il est vide.
+# ---------------------------------------------------------------------------
+
+# Copies en mémoire : pas de requête à chaque changement d'état vocal.
+VOCAL_TRIGGERS: dict[int, int] = {}  # serveur -> salon créateur
+VOCAL_TEMP: set[int] = set()         # salons créés par le bot (gardés en base)
+
+
+def load_vocal():
+    triggers = db_rows("SELECT guild_id, channel_id FROM vocal_config")
+    temps = db_rows("SELECT channel_id FROM vocal_temp")
+    VOCAL_TRIGGERS.clear()
+    VOCAL_TRIGGERS.update({r["guild_id"]: r["channel_id"] for r in triggers})
+    VOCAL_TEMP.clear()
+    VOCAL_TEMP.update(r["channel_id"] for r in temps)
+
+
+def forget_temp_channel(channel_id: int):
+    VOCAL_TEMP.discard(channel_id)
+    db_rows("DELETE FROM vocal_temp WHERE channel_id = %s", (channel_id,))
+
+
+async def delete_if_empty(channel: discord.VoiceChannel):
+    if channel.id not in VOCAL_TEMP or channel.members:
+        return
+    try:
+        await channel.delete(reason="Salon vocal temporaire vide")
+    except discord.NotFound:
+        pass
+    except discord.HTTPException:
+        traceback.print_exc()
+        return
+    forget_temp_channel(channel.id)
+
+
+async def create_temp_channel(member: discord.Member, trigger: discord.VoiceChannel):
+    try:
+        channel = await member.guild.create_voice_channel(
+            member.display_name[:100], category=trigger.category, reason="Salon vocal temporaire"
+        )
+    except discord.HTTPException:
+        traceback.print_exc()
+        return
+    VOCAL_TEMP.add(channel.id)
+    try:
+        db_rows("INSERT INTO vocal_temp (channel_id, guild_id) VALUES (%s, %s)", (channel.id, member.guild.id))
+    except Exception:
+        traceback.print_exc()
+    try:
+        await member.move_to(channel, reason="Salon vocal temporaire")
+    except discord.HTTPException:
+        # Membre déjà reparti ou droit « Déplacer des membres » manquant.
+        traceback.print_exc()
+        await delete_if_empty(channel)
+
+
+async def clean_temp_channels():
+    """Au démarrage : supprime les salons restés vides pendant que le bot était éteint."""
+    for row in db_rows("SELECT channel_id, guild_id FROM vocal_temp"):
+        guild = bot.get_guild(row["guild_id"])
+        if guild is None or guild.unavailable:
+            continue
+        channel = guild.get_channel(row["channel_id"])
+        if channel is None:
+            forget_temp_channel(row["channel_id"])
+        else:
+            await delete_if_empty(channel)
+
+
+@bot.listen("on_voice_state_update")
+async def temp_voice_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if before.channel == after.channel:  # micro coupé, partage d'écran...
+        return
+    if before.channel is not None:
+        await delete_if_empty(before.channel)
+    if after.channel is not None and after.channel.id == VOCAL_TRIGGERS.get(member.guild.id) and not member.bot:
+        await create_temp_channel(member, after.channel)
+
+
+async def vocal_set_trigger(interaction: discord.Interaction, channel: discord.VoiceChannel):
+    await interaction.response.defer(ephemeral=True)
+    me = interaction.guild.me
+    perms = channel.category.permissions_for(me) if channel.category else me.guild_permissions
+    missing = [
+        label for ok, label in (
+            (perms.view_channel, "Voir les salons"), (perms.manage_channels, "Gérer les salons"),
+            (perms.connect, "Se connecter"), (perms.move_members, "Déplacer des membres"),
+        ) if not ok
+    ]
+    if missing:
+        return await roles_reply(interaction, "Il me manque : " + ", ".join(missing) + ".")
+    db_rows(
+        "INSERT INTO vocal_config (guild_id, channel_id) VALUES (%s, %s) "
+        "ON CONFLICT (guild_id) DO UPDATE SET channel_id = EXCLUDED.channel_id",
+        (interaction.guild_id, channel.id),
+    )
+    VOCAL_TRIGGERS[interaction.guild_id] = channel.id
+    await roles_reply(interaction, f"✅ Rejoindre {channel.mention} crée maintenant un salon temporaire.")
+
+
+vocal_group = app_commands.Group(name="vocal", description="Salons vocaux temporaires")
+
+
+@vocal_group.command(name="config", description="Configurer les salons vocaux temporaires")
+async def vocal_config_command(interaction: discord.Interaction):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("Il te faut la permission « Gérer le serveur ».", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    async def chosen(i: discord.Interaction, option: str):
+        if option == "salon":
+            view = WizardView()
+
+            async def pick(i2, channel):
+                await finish(i2, view, vocal_set_trigger, channel)
+            add_channel_select(view, "Salon à rejoindre", pick, discord.ChannelType.voice)
+            await show_step(i, "Quel salon vocal doit créer les salons temporaires ?", view)
+        else:
+            await i.response.defer(ephemeral=True)
+            db_rows("DELETE FROM vocal_config WHERE guild_id = %s", (i.guild_id,))
+            VOCAL_TRIGGERS.pop(i.guild_id, None)
+            await roles_reply(i, "Salons temporaires désactivés ✅")
+
+    await interaction.followup.send("Configuration des salons vocaux temporaires :", view=menu({
+        "salon": "Choisir le salon créateur",
+        "stop": "Désactiver",
+    }, chosen), ephemeral=True)
+
+
+bot.tree.add_command(vocal_group)
+
+
 @bot.event
 async def on_ready():
     init_db()
@@ -2613,6 +2751,13 @@ async def on_ready():
         traceback.print_exc()
     if not cine_announce_loop.is_running():
         cine_announce_loop.start()
+
+    # Salons vocaux temporaires.
+    try:
+        load_vocal()
+        await clean_temp_channels()
+    except Exception:
+        traceback.print_exc()
 
     # Boîte à idées : chargement de la configuration puis rattrapage.
     try:
