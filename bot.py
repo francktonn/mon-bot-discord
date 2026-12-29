@@ -2012,11 +2012,19 @@ def role_refusal(role: discord.Role) -> str | None:
 
 def role_panel_message(panel: dict) -> tuple[discord.Embed, list[discord.File]]:
     """L'embed du panneau et son image (liste vide si le fichier manque)."""
+    # Le dernier paragraphe du texte passe sous la bannière, dans le pied de page.
+    text = (panel.get("body") or ROLE_PANEL_TEXT).replace("\r\n", "\n").strip()
+    body, separator, footer = text.rpartition("\n\n")
+    if not separator:
+        body, footer = text, ""
     embed = discord.Embed(
         title=panel.get("title") or ROLE_PANEL_TITLE,
-        description=panel.get("body") or ROLE_PANEL_TEXT,
+        description=body.strip(),
         color=ROLE_PANEL_COLOR,
     )
+    if footer:
+        # Le pied de page n'interprète pas le gras ni le soulignement.
+        embed.set_footer(text=footer.replace("**", "").replace("__", ""))
     if not os.path.isfile(ROLE_PANEL_IMAGE):
         print(f"Image du panneau introuvable : {ROLE_PANEL_IMAGE}")
         return embed, []
