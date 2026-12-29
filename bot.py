@@ -2891,6 +2891,62 @@ async def poll_command(interaction: discord.Interaction):
     await interaction.response.send_modal(WizardModal("Nouveau sondage", fields, create_poll))
 
 
+# ---------------------------------------------------------------------------
+# Aide : /fami help. À compléter quand une commande est ajoutée.
+# ---------------------------------------------------------------------------
+
+HELP_SECTIONS = (
+    ("📊 Sondages — Administrateur",
+     "`/sondage` : créer un sondage anonyme (question + 2 à 10 réponses). "
+     "Tout le monde peut voter et changer son vote. Le bouton 🔒 le clôture."),
+    ("🎭 Rôles à choix — Gérer le serveur et les rôles",
+     "`/roles config` : créer ou supprimer des catégories, ajouter ou retirer des rôles et leurs emojis, "
+     "modifier le texte, voir la configuration et publier le panneau."),
+    ("🔗 Réseaux — Gérer le serveur",
+     "`/lien config` : ajouter, modifier ou retirer un réseau (nom, emoji, lien, texte, couleur), "
+     "modifier le texte du panneau et le publier."),
+    ("🔊 Salons vocaux temporaires — Gérer le serveur",
+     "`/vocal config` : choisir le salon « créateur » ou désactiver la fonction. "
+     "Le rejoindre crée un salon à ton pseudo, supprimé dès qu'il est vide."),
+    ("👋 Bienvenue et départs",
+     "`/bienvenue config` *(Gérer le serveur)* : cartes d'arrivée et de départ, bouton « Bienvenue fami », "
+     "autocollants et suivi de DraftBot.\n"
+     "`/bienvenue apercu` : prévisualiser la configuration actuelle."),
+    ("🎬 Cinédimanche — Gérer le serveur",
+     "`/cine config` : salon, jour et heure de l'annonce, choisir ou effacer le film, annoncer maintenant.\n"
+     "`/cine voir` : voir le film prévu et la configuration."),
+    ("💡 Boîte à idées — Gérer le serveur",
+     "`/idees config` : choisir le salon et le forum, ou désactiver. "
+     "Les idées écrites dans le salon sont publiées anonymement dans le forum."),
+    ("❓ Aide", "`/fami help` *(Administrateur)* : afficher ce message dans le salon."),
+)
+
+
+fami_group = app_commands.Group(
+    name="fami", description="Aide de FamiBot",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True),
+)
+
+
+@fami_group.command(name="help", description="Voir toutes les commandes et leurs explications")
+async def fami_help(interaction: discord.Interaction):
+    # Vérifié aussi ici : les réglages du serveur peuvent élargir l'accès à la commande.
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("Il te faut la permission « Administrateur ».", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="📖 Les commandes de FamiBot",
+        description="La permission indiquée est celle nécessaire pour utiliser la commande.",
+        color=0x9B5CF6,
+    )
+    for name, value in HELP_SECTIONS:
+        embed.add_field(name=name, value=value, inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+bot.tree.add_command(fami_group)
+
+
 @bot.event
 async def on_ready():
     init_db()
