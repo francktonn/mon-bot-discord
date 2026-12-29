@@ -72,9 +72,9 @@ EMBED_COLOR = 0x5865F2  # blurple
 DEFAULT_WELCOME_TEMPLATE = "Bienvenue {membre} sur **{serveur}** ! 🎉"
 
 # Carte de bienvenue (embed + image) postée dans le salon de bienvenue.
-DEFAULT_CARD_TEMPLATE = "🎉 Bienvenue **{pseudo}** 🎉 !"
-CARD_TITLE = "Ho ! Un nouveau membre !"
-CARD_COLOR = 0xE0704F  # barre orange à gauche de l'embed
+DEFAULT_CARD_TEMPLATE = "Dis bonjour à **{pseudo}**, qui vient d'arriver ! 👋"
+CARD_TITLE = "✨ La famille s'agrandit !"
+CARD_COLOR = 0x9B5CF6  # barre violette à gauche de l'embed
 CARD_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Montserrat-Bold.ttf")
 
 # Annonce du Cinédimanche : le jour et l'heure se règlent avec /cine config
@@ -613,40 +613,55 @@ def _card_font(size: int):
         return ImageFont.load_default(size=size)
 
 
-def render_welcome_card(avatar_bytes: bytes, server_name: str) -> io.BytesIO:
-    """Dessine l'image : photo de profil ronde à gauche, texte à droite."""
-    width, height, size = 1000, 300, 220
-    card = Image.new("RGB", (width, height), (43, 45, 49))
+def render_welcome_card(avatar_bytes: bytes, pseudo: str, server_name: str) -> io.BytesIO:
+    """Dessine l'image : fond dégradé violet, photo de profil au centre, texte dessous."""
+    width, height, size = 1000, 500, 210
 
+    # Dégradé diagonal : un petit carré de 2x2 pixels agrandi.
+    corners = Image.new("RGB", (2, 2))
+    corners.putdata([(24, 18, 56), (62, 32, 112), (58, 28, 104), (128, 52, 140)])
+    card = corners.resize((width, height), Image.BILINEAR).convert("RGBA")
+
+    # Halos discrets dans les coins.
+    halos = Image.new("RGBA", card.size, (0, 0, 0, 0))
+    halo_draw = ImageDraw.Draw(halos)
+    for x, y, r in ((60, 40, 170), (940, 460, 210), (880, 70, 60), (130, 430, 40)):
+        halo_draw.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 16))
+    card.alpha_composite(halos)
+
+    def disc(diameter: int):
+        # Masque dessiné en grand puis réduit, pour un cercle aux bords lisses.
+        mask = Image.new("L", (diameter * 4, diameter * 4), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, diameter * 4 - 1, diameter * 4 - 1), fill=255)
+        return mask.resize((diameter, diameter), Image.LANCZOS)
+
+    top = 36
+    ring = size + 16
+    card.paste((255, 255, 255), ((width - ring) // 2, top - 8), disc(ring))
     avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((size, size), Image.LANCZOS)
-    # Masque dessiné en grand puis réduit, pour un cercle aux bords lisses.
-    mask = Image.new("L", (size * 4, size * 4), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
-    mask = mask.resize((size, size), Image.LANCZOS)
     backdrop = Image.new("RGBA", (size, size), (30, 31, 34, 255))
     backdrop.alpha_composite(avatar)
-    card.paste(backdrop.convert("RGB"), (40, (height - size) // 2), mask)
+    card.paste(backdrop, ((width - size) // 2, top), disc(size))
 
     draw = ImageDraw.Draw(card)
-    left, max_width = 300, width - 300 - 30
-    # La police ne sait pas dessiner les emojis : on les retire du nom du serveur.
-    name = "".join(c for c in server_name if ord(c) < 0x2500).strip() or "le serveur"
 
-    def line(text: str, y: int, font_size: int):
+    def line(text: str, fallback: str, y: int, font_size: int, color):
+        # La police ne sait pas dessiner les emojis : on les retire.
+        text = "".join(c for c in text if ord(c) < 0x2500).strip() or fallback
         font = _card_font(font_size)
-        while draw.textlength(text, font=font) > max_width and font_size > 24:
+        while draw.textlength(text, font=font) > width - 80 and font_size > 24:
             font_size -= 2
             font = _card_font(font_size)
-        while draw.textlength(text, font=font) > max_width and len(text) > 2:
+        while draw.textlength(text, font=font) > width - 80 and len(text) > 2:
             text = text[:-2] + "…"
-        draw.text((left, y), text, font=font, fill=(255, 255, 255), anchor="lm")
+        draw.text((width // 2, y), text, font=font, fill=color, anchor="mm")
 
-    line("Bienvenue", 92, 100)
-    line("sur le serveur Discord", 180, 44)
-    line(name, 232, 50)
+    line("B I E N V E N U E", "", 305, 30, (233, 196, 255))
+    line(pseudo, "nouveau membre", 372, 68, (255, 255, 255))
+    line(f"Tu fais maintenant partie de {server_name}", "", 446, 30, (214, 205, 240))
 
     output = io.BytesIO()
-    card.save(output, "PNG")
+    card.convert("RGB").save(output, "PNG")
     output.seek(0)
     return output
 
@@ -663,7 +678,7 @@ async def build_welcome_card(member: discord.Member, template: str) -> tuple[dis
     embed = discord.Embed(title=CARD_TITLE, description=fill_card_template(template, member), color=CARD_COLOR)
     try:
         avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-        image = await asyncio.to_thread(render_welcome_card, avatar, member.guild.name)
+        image = await asyncio.to_thread(render_welcome_card, avatar, member.display_name, member.guild.name)
     except Exception:
         # Sans image, on garde quand même la photo de profil en vignette.
         traceback.print_exc()
