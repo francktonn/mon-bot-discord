@@ -168,14 +168,34 @@ async def make_source(track: Track) -> tuple[discord.AudioSource, str | None]:
     headers = "".join(f"{k}: {v}\r\n" for k, v in (info.get("http_headers") or {}).items())
     if headers:
         before += f" -headers {shlex.quote(headers)}"
+    print(f"[musique] flux : codec={info.get('acodec')} protocole={info.get('protocol')}", flush=True)
     source = discord.FFmpegOpusAudio(
-        info["url"], codec=info.get("acodec"), executable=imageio_ffmpeg.get_ffmpeg_exe(),
+        info["url"], executable=imageio_ffmpeg.get_ffmpeg_exe(),
         before_options=before, options="-vn",
     )
     return source, fallback
 
 
 # --- Lecture ----------------------------------------------------------------
+
+class CountedSource(discord.AudioSource):
+    """Compte les paquets audio envoyés (20 ms chacun), pour diagnostiquer les silences."""
+
+    def __init__(self, source: discord.AudioSource):
+        self.source = source
+        self.packets = 0
+
+    def read(self) -> bytes:
+        data = self.source.read()
+        if data:
+            self.packets += 1
+        return data
+
+    def is_opus(self) -> bool:
+        return self.source.is_opus()
+
+    def cleanup(self):
+        self.source.cleanup()
 
 class Player:
     """La file d'attente d'un serveur."""
@@ -219,6 +239,7 @@ class Player:
                     if self.skipped or not self.voice.is_connected():
                         source.cleanup()
                         continue
+                    source = CountedSource(source)
                     done = asyncio.Event()
 
                     def after(error, done=done):
@@ -236,6 +257,10 @@ class Player:
                     note = f"\n-# YouTube indisponible, version SoundCloud : {discord.utils.escape_markdown(fallback)}"
                 await self.say(f"🎶 En cours : **{name}** (demandé par {self.current.requester}){note}")
                 await done.wait()
+                print(f"[musique] fin : {source.packets} paquets ({source.packets / 50:.0f} s), "
+                      f"salon={self.voice.channel}, connecté={self.voice.is_connected()}", flush=True)
+                if not source.packets and not self.skipped:
+                    await self.say(f"⚠️ Aucun son reçu pour **{name}** (détails dans les logs).")
                 self.current = None
         finally:
             self.current = None
