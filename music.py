@@ -2,6 +2,7 @@
 
 Spotify ne permet pas de diffuser son audio : on lit les titres depuis le lien,
 puis on joue la première correspondance trouvée sur YouTube.
+Si YouTube refuse de répondre au serveur, on cherche le même titre sur SoundCloud.
 """
 
 import asyncio
@@ -103,7 +104,14 @@ async def find_tracks(text: str, requester: str) -> list[Track]:
             raise MusicError("Seuls les liens YouTube, SoundCloud et Spotify sont acceptés.")
         query = text
 
-    info = await asyncio.to_thread(_extract, query, True)
+    try:
+        info = await asyncio.to_thread(_extract, query, True)
+    except yt_dlp.utils.DownloadError:
+        # Vidéo YouTube refusée : son titre suffit pour la chercher sur SoundCloud.
+        title = await _youtube_title(text) if urlparse(text).hostname in YOUTUBE_HOSTS else None
+        if title is None:
+            raise
+        return [Track(title, query, requester)]
     entries = info.get("entries")
     if entries is None:
         entries = [info]
@@ -116,19 +124,55 @@ async def find_tracks(text: str, requester: str) -> list[Track]:
     return tracks
 
 
-async def make_source(track: Track) -> discord.AudioSource:
-    """L'adresse du flux expire : on la demande juste avant de jouer."""
-    info = await asyncio.to_thread(_extract, track.query, False)
-    if "entries" in info:
-        info = next(e for e in info["entries"] if e)
+async def _youtube_title(link: str) -> str | None:
+    """Titre d'une vidéo via l'API publique oEmbed de YouTube."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get("https://www.youtube.com/oembed", params={"url": link, "format": "json"}) as r:
+                return (await r.json())["title"] if r.status == 200 else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError):
+        return None
+
+
+def _soundcloud_match(title: str) -> dict:
+    """Premier résultat SoundCloud lisible en entier (pas un extrait de 30 s)."""
+    # « (Official Video) », « [Clip officiel] »... gênent la recherche.
+    words = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title).strip() or title
+    for entry in _extract(f"scsearch5:{words}", True).get("entries") or []:
+        try:
+            info = _extract(entry.get("webpage_url") or entry["url"], False)
+        except yt_dlp.utils.DownloadError:
+            continue
+        if (info.get("duration") or 0) > 35:
+            return info
+    raise MusicError("Introuvable sur SoundCloud")
+
+
+async def make_source(track: Track) -> tuple[discord.AudioSource, str | None]:
+    """L'adresse du flux expire : on la demande juste avant de jouer.
+    Renvoie aussi le titre SoundCloud si on a dû se rabattre dessus."""
+    fallback = None
+    try:
+        info = await asyncio.to_thread(_extract, track.query, False)
+        if "entries" in info:
+            info = next((e for e in info["entries"] if e), None)
+            if info is None:
+                raise MusicError("Aucun résultat")
+    except yt_dlp.utils.DownloadError:
+        from_youtube = track.query.startswith("ytsearch") or urlparse(track.query).hostname in YOUTUBE_HOSTS
+        if not from_youtube:
+            raise
+        info = await asyncio.to_thread(_soundcloud_match, track.title)
+        fallback = info.get("title") or track.title
     before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
     headers = "".join(f"{k}: {v}\r\n" for k, v in (info.get("http_headers") or {}).items())
     if headers:
         before += f" -headers {shlex.quote(headers)}"
-    return discord.FFmpegOpusAudio(
+    source = discord.FFmpegOpusAudio(
         info["url"], codec=info.get("acodec"), executable=imageio_ffmpeg.get_ffmpeg_exe(),
         before_options=before, options="-vn",
     )
+    return source, fallback
 
 
 # --- Lecture ----------------------------------------------------------------
@@ -171,7 +215,7 @@ class Player:
                 self.current, self.skipped = self.queue.popleft(), False
                 name = discord.utils.escape_markdown(self.current.title)
                 try:
-                    source = await make_source(self.current)
+                    source, fallback = await make_source(self.current)
                     if self.skipped or not self.voice.is_connected():
                         source.cleanup()
                         continue
@@ -187,7 +231,10 @@ class Player:
                     traceback.print_exc()
                     await self.say(f"⚠️ Impossible de lire **{name}**, je passe au suivant.")
                     continue
-                await self.say(f"🎶 En cours : **{name}** (demandé par {self.current.requester})")
+                note = ""
+                if fallback:
+                    note = f"\n-# YouTube indisponible, version SoundCloud : {discord.utils.escape_markdown(fallback)}"
+                await self.say(f"🎶 En cours : **{name}** (demandé par {self.current.requester}){note}")
                 await done.wait()
                 self.current = None
         finally:
