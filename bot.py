@@ -57,6 +57,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+import music
 from aiohttp import web  # (aiohttp est aussi importé en entier ci-dessus pour TMDB)
 
 load_dotenv()
@@ -3149,6 +3150,9 @@ HELP_SECTIONS = (
      "Les idées écrites dans le salon sont publiées anonymement dans le forum."),
     ("📁 Salons — Gérer les salons",
      "`/salon config` : créer pas à pas un salon textuel ou vocal nommé « emoji︱nom » et choisir qui peut le voir et y écrire."),
+    ("🎵 Musique — Tout le monde",
+     "`/play` : jouer un lien YouTube, Spotify ou SoundCloud (ou un titre). "
+     "`/pause` (et reprendre), `/skip`, `/shuffle`, `/queue`, `/stop`."),
     ("❓ Aide", "`/fami help` *(Administrateur)* : afficher ce message dans le salon."),
 )
 
@@ -3176,6 +3180,7 @@ async def fami_help(interaction: discord.Interaction):
 
 
 bot.tree.add_command(fami_group)
+music.setup(bot)
 
 
 @bot.event
