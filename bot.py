@@ -3151,7 +3151,7 @@ HELP_SECTIONS = (
     ("📁 Salons — Gérer les salons",
      "`/salon config` : créer pas à pas un salon textuel ou vocal nommé « emoji︱nom » et choisir qui peut le voir et y écrire."),
     ("🎵 Musique — Tout le monde",
-     "`/play` : jouer un lien YouTube, Spotify ou SoundCloud (ou un titre). "
+     "`/play` : jouer un lien SoundCloud ou chercher un titre sur SoundCloud. "
      "`/pause` (et reprendre), `/skip`, `/shuffle`, `/queue`, `/stop`."),
     ("❓ Aide", "`/fami help` *(Administrateur)* : afficher ce message dans le salon."),
 )

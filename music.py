@@ -1,22 +1,16 @@
-"""Musique : /play /pause /skip /shuffle /queue /stop (YouTube, SoundCloud, Spotify).
-
-Spotify ne permet pas de diffuser son audio : on lit les titres depuis le lien,
-puis on joue la première correspondance trouvée sur YouTube.
-Si YouTube refuse de répondre au serveur, on cherche le même titre sur SoundCloud.
-"""
+"""Musique SoundCloud : /play /pause /skip /shuffle /queue /stop."""
 
 import asyncio
-import json
 import random
 import re
 import shlex
+import time
 import traceback
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import aiohttp
-import deno
 import discord
 import imageio_ffmpeg
 import yt_dlp
@@ -25,15 +19,18 @@ from discord import app_commands
 MAX_QUEUE = 200
 IDLE_SECONDS = 180  # le bot quitte le vocal après 3 min sans musique
 COLOR = 0x9B5CF6
-YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
-SOUNDCLOUD_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
+SOUNDCLOUD_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
+SHORT_HOST = "on.soundcloud.com"  # liens de partage de l'application mobile
+FRESH_SECONDS = 60  # au-delà, l'adresse du flux est redemandée
 
 
 @dataclass
 class Track:
     title: str
-    query: str  # lien ou recherche « ytsearch1:... »
+    query: str  # lien SoundCloud
     requester: str
+    info: dict | None = None  # déjà obtenu par /play : évite de le redemander
+    fetched: float = 0.0
 
 
 class MusicError(Exception):
@@ -49,95 +46,15 @@ def _extract(query: str, flat: bool) -> dict:
         "format": "bestaudio/best",
         "playlistend": MAX_QUEUE,
         "extract_flat": "in_playlist" if flat else False,
-        # Uniquement YouTube et SoundCloud : aucun autre site n'est contacté.
-        "allowed_extractors": [r"youtube.*", r"soundcloud.*"],
-        "js_runtimes": {"deno": {"path": deno.find_deno_bin()}},
+        # Uniquement SoundCloud : aucun autre site n'est contacté.
+        "allowed_extractors": [r"soundcloud.*"],
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         return ydl.extract_info(query, download=False)
 
 
-def parse_spotify_page(page: str) -> list[str]:
-    """« Artiste Titre » pour chaque morceau de la page intégrée Spotify."""
-    match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
-    if not match:
-        return []
-    try:
-        entity = json.loads(match.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
-        if entity.get("trackList"):  # playlist ou album
-            return [f"{t.get('subtitle', '')} {t['title']}".replace("\xa0", " ").strip() for t in entity["trackList"]]
-        artists = " ".join(a["name"] for a in entity.get("artists", []))
-        return [f"{artists} {entity.get('name') or entity['title']}".strip()]
-    except (KeyError, TypeError, ValueError):
-        return []
-
-
-async def _spotify_titles(path: str) -> list[str]:
-    match = re.search(r"/(track|album|playlist)/([A-Za-z0-9]+)", path)
-    if not match:
-        raise MusicError("Lien Spotify non pris en charge : il faut un morceau, un album ou une playlist.")
-    url = f"https://open.spotify.com/embed/{match.group(1)}/{match.group(2)}"
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}) as response:
-                page = await response.text()
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        raise MusicError("Spotify ne répond pas, réessaie dans un instant.")
-    titles = parse_spotify_page(page)
-    if not titles:
-        raise MusicError("Impossible de lire ce lien Spotify (est-il public ?).")
-    return titles
-
-
-async def find_tracks(text: str, requester: str) -> list[Track]:
-    """Transforme un lien (ou des mots-clés) en liste de morceaux."""
-    text = text.strip().strip("<>")
-    if not re.match(r"https?://", text):
-        query = f"ytsearch1:{text}"
-    else:
-        url = urlparse(text)
-        host = (url.hostname or "").lower()
-        if host == "open.spotify.com":
-            titles = await _spotify_titles(url.path)
-            return [Track(t, f"ytsearch1:{t}", requester) for t in titles[:MAX_QUEUE]]
-        if host not in YOUTUBE_HOSTS | SOUNDCLOUD_HOSTS:
-            raise MusicError("Seuls les liens YouTube, SoundCloud et Spotify sont acceptés.")
-        query = text
-
-    try:
-        info = await asyncio.to_thread(_extract, query, True)
-    except yt_dlp.utils.DownloadError:
-        # Vidéo YouTube refusée : son titre suffit pour la chercher sur SoundCloud.
-        title = await _youtube_title(text) if urlparse(text).hostname in YOUTUBE_HOSTS else None
-        if title is None:
-            raise
-        return [Track(title, query, requester)]
-    entries = info.get("entries")
-    if entries is None:
-        entries = [info]
-    tracks = []
-    for entry in entries:
-        link = entry and (entry.get("webpage_url") or entry.get("url"))
-        if link:
-            title = entry.get("title") or link.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
-            tracks.append(Track(title, link, requester))
-    return tracks
-
-
-async def _youtube_title(link: str) -> str | None:
-    """Titre d'une vidéo via l'API publique oEmbed de YouTube."""
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.get("https://www.youtube.com/oembed", params={"url": link, "format": "json"}) as r:
-                return (await r.json())["title"] if r.status == 200 else None
-    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError):
-        return None
-
-
-def _soundcloud_match(title: str) -> dict:
-    """Premier résultat SoundCloud lisible en entier (pas un extrait de 30 s)."""
-    # « (Official Video) », « [Clip officiel] »... gênent la recherche.
-    words = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title).strip() or title
+def _search(words: str) -> dict:
+    """Premier résultat lisible en entier (pas un extrait de 30 s)."""
     for entry in _extract(f"scsearch5:{words}", True).get("entries") or []:
         try:
             info = _extract(entry.get("webpage_url") or entry["url"], False)
@@ -145,35 +62,68 @@ def _soundcloud_match(title: str) -> dict:
             continue
         if (info.get("duration") or 0) > 35:
             return info
-    raise MusicError("Introuvable sur SoundCloud")
+    raise MusicError("Aucun morceau complet trouvé sur SoundCloud.")
 
 
-async def make_source(track: Track) -> tuple[discord.AudioSource, str | None]:
-    """L'adresse du flux expire : on la demande juste avant de jouer.
-    Renvoie aussi le titre SoundCloud si on a dû se rabattre dessus."""
-    fallback = None
+async def _expand_short_link(link: str) -> str:
     try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(link, allow_redirects=False) as response:
+                target = response.headers.get("Location", "")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        raise MusicError("SoundCloud ne répond pas, réessaie dans un instant.")
+    if (urlparse(target).hostname or "").lower() not in SOUNDCLOUD_HOSTS:
+        raise MusicError("Lien SoundCloud introuvable.")
+    return target
+
+
+def _title_of(entry: dict, link: str) -> str:
+    if entry.get("title"):
+        return entry["title"]
+    # Dans les playlists, le titre manque souvent : on le déduit de l'adresse.
+    slug = urlparse(link).path.rstrip("/").rsplit("/", 1)[-1]
+    return "Morceau SoundCloud" if not slug or slug.isdigit() else slug.replace("-", " ")
+
+
+def _track(info: dict, requester: str) -> Track:
+    link = info.get("webpage_url") or info["url"]
+    return Track(_title_of(info, link), link, requester, info, time.monotonic())
+
+
+async def find_tracks(text: str, requester: str) -> list[Track]:
+    """Transforme un lien SoundCloud (ou des mots-clés) en liste de morceaux."""
+    text = text.strip().strip("<>")
+    if not re.match(r"https?://", text):
+        return [_track(await asyncio.to_thread(_search, text), requester)]
+
+    host = (urlparse(text).hostname or "").lower()
+    if host == SHORT_HOST:
+        text = await _expand_short_link(text)
+    elif host not in SOUNDCLOUD_HOSTS:
+        raise MusicError("Seuls les liens SoundCloud sont acceptés (ou un titre à chercher).")
+
+    info = await asyncio.to_thread(_extract, text, True)
+    entries = info.get("entries")
+    if entries is None:
+        return [_track(info, requester)]
+    links = [(e, e.get("webpage_url") or e.get("url")) for e in entries if e]
+    return [Track(_title_of(e, link), link, requester) for e, link in links if link]
+
+
+async def make_source(track: Track) -> discord.AudioSource:
+    info, track.info = track.info, None
+    # L'adresse du flux expire : on ne réutilise que si elle vient d'être obtenue.
+    if info is None or "url" not in info or time.monotonic() - track.fetched > FRESH_SECONDS:
         info = await asyncio.to_thread(_extract, track.query, False)
-        if "entries" in info:
-            info = next((e for e in info["entries"] if e), None)
-            if info is None:
-                raise MusicError("Aucun résultat")
-    except yt_dlp.utils.DownloadError:
-        from_youtube = track.query.startswith("ytsearch") or urlparse(track.query).hostname in YOUTUBE_HOSTS
-        if not from_youtube:
-            raise
-        info = await asyncio.to_thread(_soundcloud_match, track.title)
-        fallback = info.get("title") or track.title
+        track.title = info.get("title") or track.title
     before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
     headers = "".join(f"{k}: {v}\r\n" for k, v in (info.get("http_headers") or {}).items())
     if headers:
         before += f" -headers {shlex.quote(headers)}"
     print(f"[musique] flux : codec={info.get('acodec')} protocole={info.get('protocol')}", flush=True)
-    source = discord.FFmpegOpusAudio(
-        info["url"], executable=imageio_ffmpeg.get_ffmpeg_exe(),
-        before_options=before, options="-vn",
+    return discord.FFmpegOpusAudio(
+        info["url"], executable=imageio_ffmpeg.get_ffmpeg_exe(), before_options=before, options="-vn",
     )
-    return source, fallback
 
 
 # --- Lecture ----------------------------------------------------------------
@@ -235,7 +185,8 @@ class Player:
                 self.current, self.skipped = self.queue.popleft(), False
                 name = discord.utils.escape_markdown(self.current.title)
                 try:
-                    source, fallback = await make_source(self.current)
+                    source = await make_source(self.current)
+                    name = discord.utils.escape_markdown(self.current.title)
                     if self.skipped or not self.voice.is_connected():
                         source.cleanup()
                         continue
@@ -252,10 +203,7 @@ class Player:
                     traceback.print_exc()
                     await self.say(f"⚠️ Impossible de lire **{name}**, je passe au suivant.")
                     continue
-                note = ""
-                if fallback:
-                    note = f"\n-# YouTube indisponible, version SoundCloud : {discord.utils.escape_markdown(fallback)}"
-                await self.say(f"🎶 En cours : **{name}** (demandé par {self.current.requester}){note}")
+                await self.say(f"🎶 En cours : **{name}** (demandé par {self.current.requester})")
                 await done.wait()
                 print(f"[musique] fin : {source.packets} paquets ({source.packets / 50:.0f} s), "
                       f"salon={self.voice.channel}, connecté={self.voice.is_connected()}", flush=True)
@@ -303,8 +251,8 @@ async def _player_for(interaction: discord.Interaction) -> Player | None:
     return player
 
 
-@app_commands.command(name="play", description="Jouer un lien YouTube, Spotify ou SoundCloud")
-@app_commands.describe(lien="Un lien, ou le nom d'un morceau")
+@app_commands.command(name="play", description="Jouer un son SoundCloud")
+@app_commands.describe(lien="Un lien SoundCloud, ou le nom d'un morceau")
 @app_commands.guild_only()
 async def play(interaction: discord.Interaction, lien: str):
     state = interaction.user.voice
