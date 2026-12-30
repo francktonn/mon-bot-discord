@@ -2895,6 +2895,201 @@ async def poll_command(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# Création de salon simplifiée : /salon crée un salon nommé « emoji︱nom ».
+# ---------------------------------------------------------------------------
+
+CHANNEL_SEPARATOR = "︱"  # U+FE31, la barre entre l'emoji et le nom
+
+
+def channel_overwrites(guild: discord.Guild, category, viewers: list, writers: list, voice: bool) -> dict:
+    """Permissions du nouveau salon. Dictionnaire vide : il suit sa catégorie.
+    `viewers` vide : visible comme la catégorie. `writers` vide : tous ceux qui voient peuvent écrire."""
+    everyone = guild.default_role
+    # Choisir @everyone revient à ne rien restreindre.
+    viewers = [] if everyone in viewers else viewers
+    writers = [] if everyone in writers else writers
+    if not viewers and not writers:
+        return {}
+
+    overwrites = {}
+    if not viewers and category is not None:
+        overwrites = {t: discord.PermissionOverwrite.from_pair(*o.pair()) for t, o in category.overwrites.items()}
+
+    def rule(target):
+        return overwrites.setdefault(target, discord.PermissionOverwrite())
+
+    write_perms = ["send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads"]
+    if voice:
+        write_perms.append("speak")
+    see_perms = ["view_channel", "connect"] if voice else ["view_channel"]
+
+    if viewers:
+        rule(everyone).update(**dict.fromkeys(see_perms, False))
+        for target in viewers:
+            rule(target).update(**dict.fromkeys(see_perms, True))
+    if writers:
+        rule(everyone)
+        for overwrite in overwrites.values():
+            overwrite.update(**dict.fromkeys(write_perms, False))
+        for target in writers:
+            rule(target).update(**dict.fromkeys(see_perms + write_perms, True))
+
+    # Le bot garde l'accès au salon. Discord refuse qu'il accorde une permission qu'il n'a pas.
+    mine = guild.me.guild_permissions
+    rule(guild.me).update(**{p: True for p in see_perms + write_perms + ["manage_channels"] if getattr(mine, p)})
+    # Et il ne peut pas non plus en refuser une qu'il n'a pas.
+    for overwrite in overwrites.values():
+        overwrite.update(**{p: None for p in write_perms + see_perms if not getattr(mine, p)})
+    return overwrites
+
+
+async def create_channel(interaction: discord.Interaction, data: dict):
+    await interaction.response.defer()
+    guild, category, voice = interaction.guild, data["category"], data["voice"]
+    overwrites = channel_overwrites(guild, category, data["viewers"], data["writers"], voice)
+    make = guild.create_voice_channel if voice else guild.create_text_channel
+    options = {"category": category, "reason": f"/salon config par {interaction.user}"}
+    if overwrites:
+        options["overwrites"] = overwrites
+    try:
+        channel = await make(data["name"], **options)
+    except discord.Forbidden:
+        result = "Discord a refusé : vérifie mes permissions sur le serveur et dans cette catégorie."
+    except discord.HTTPException as error:
+        result = f"Le salon n'a pas pu être créé : {error.text}"
+    else:
+        result = f"✅ Salon créé : {channel.mention}"
+    await interaction.edit_original_response(content=result, view=None)
+
+
+def channel_type_view(data: dict) -> WizardView:
+    """Étape 1 : le type de salon. Chaque bouton ouvre le formulaire emoji + nom."""
+    view = WizardView()
+
+    def add_type(label: str, voice: bool):
+        async def chosen(interaction: discord.Interaction):
+            fields = [
+                discord.ui.TextInput(label="Emoji", placeholder="💬", max_length=16),
+                discord.ui.TextInput(label="Nom du salon", placeholder="général", max_length=80),
+            ]
+
+            async def submitted(i: discord.Interaction, icon: str, nom: str):
+                if not emoji.is_emoji(icon) or not nom:
+                    await show_step(
+                        i, "⚠️ Il faut un seul emoji classique (pas un emoji du serveur) et un nom. "
+                        "Choisis le type pour réessayer.", channel_type_view(data))
+                    return
+                data.update(voice=voice, name=f"{icon}{CHANNEL_SEPARATOR}{nom}")
+                await channel_category_step(i, data)
+            await interaction.response.send_modal(WizardModal("Nouveau salon", fields, submitted))
+        add_button(view, label, chosen)
+
+    add_type("💬 Textuel", False)
+    add_type("🔊 Vocal", True)
+    return view
+
+
+async def channel_category_step(interaction: discord.Interaction, data: dict):
+    """Étape 3 : la catégorie."""
+    view = WizardView()
+
+    async def pick(i: discord.Interaction, category):
+        data["category"] = category
+        await channel_viewers_step(i, data)
+    add_channel_select(view, "Choisis une catégorie", pick, discord.ChannelType.category)
+
+    async def none(i: discord.Interaction):
+        await pick(i, None)
+    add_button(view, "Sans catégorie", none)
+    await show_step(interaction, f"**{data['name']}** : dans quelle catégorie ?", view)
+
+
+def members_view(data: dict, key: str, placeholder: str, skip_label: str, next_step) -> WizardView:
+    """Choix de membres et/ou de rôles, avec un bouton pour passer l'étape."""
+    view = WizardView()
+
+    async def chosen(interaction: discord.Interaction, values):
+        data[key] = [v for v in values if isinstance(v, (discord.Role, discord.Member))]
+        if not data[key]:
+            await interaction.response.send_message("Je n'arrive pas à lire ce choix, réessaie.", ephemeral=True)
+            return
+        await next_step(interaction, data)
+    add_select(view, discord.ui.MentionableSelect(placeholder=placeholder, max_values=25), chosen)
+
+    async def skip(interaction: discord.Interaction):
+        data[key] = []
+        await next_step(interaction, data)
+    add_button(view, skip_label, skip)
+    return view
+
+
+async def channel_viewers_step(interaction: discord.Interaction, data: dict):
+    """Étape 4 : qui peut voir."""
+    skip_label = "Comme la catégorie" if data["category"] else "Tout le monde"
+    view = members_view(data, "viewers", "Membres et/ou rôles", skip_label, channel_writers_step)
+    await show_step(interaction, f"**{data['name']}** : qui peut **voir** le salon ?", view)
+
+
+async def channel_writers_step(interaction: discord.Interaction, data: dict):
+    """Étape 5 : qui peut écrire (ou parler)."""
+    verb = "parler" if data["voice"] else "écrire"
+    view = members_view(data, "writers", "Membres et/ou rôles", "Pas de restriction", channel_confirm_step)
+    await show_step(interaction, f"**{data['name']}** : qui peut **{verb}** ?", view)
+
+
+async def channel_confirm_step(interaction: discord.Interaction, data: dict):
+    """Récapitulatif avant la création."""
+    def names(targets: list, default: str) -> str:
+        if not targets or interaction.guild.default_role in targets:
+            return default
+        return ", ".join(t.mention for t in targets)
+
+    category = data["category"]
+    text = (
+        f"**{data['name']}** ({'vocal' if data['voice'] else 'textuel'})\n"
+        f"Catégorie : {category.name if category else 'aucune'}\n"
+        f"Voir : {names(data['viewers'], 'comme la catégorie' if category else 'tout le monde')}\n"
+        f"{'Parler' if data['voice'] else 'Écrire'} : {names(data['writers'], 'pas de restriction')}"
+    )
+    view = WizardView()
+
+    async def confirm(i: discord.Interaction):
+        view.stop()  # évite de créer deux salons en cliquant deux fois
+        await create_channel(i, data)
+    add_button(view, "Créer le salon", confirm, discord.ButtonStyle.success)
+
+    async def restart(i: discord.Interaction):
+        view.stop()
+        await show_step(i, "Quel type de salon veux-tu créer ?", channel_type_view({}))
+    add_button(view, "Recommencer", restart)
+    await show_step(interaction, text, view)
+
+
+salon_group = app_commands.Group(
+    name="salon", description="Salons au format emoji︱nom",
+    guild_only=True, default_permissions=discord.Permissions(manage_channels=True),
+)
+
+
+@salon_group.command(name="config", description="Créer un salon pas à pas")
+async def salon_config(interaction: discord.Interaction):
+    # Vérifié aussi ici : les réglages du serveur peuvent élargir l'accès à la commande.
+    if not interaction.user.guild_permissions.manage_channels:
+        await interaction.response.send_message("Il te faut la permission « Gérer les salons ».", ephemeral=True)
+        return
+    mine = interaction.guild.me.guild_permissions
+    if not (mine.manage_channels and mine.manage_roles):
+        await interaction.response.send_message(
+            "Il me faut les permissions « Gérer les salons » et « Gérer les rôles ».", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "Quel type de salon veux-tu créer ?", view=channel_type_view({}), ephemeral=True)
+
+
+bot.tree.add_command(salon_group)
+
+
+# ---------------------------------------------------------------------------
 # Aide : /fami help. À compléter quand une commande est ajoutée.
 # ---------------------------------------------------------------------------
 
@@ -2921,6 +3116,8 @@ HELP_SECTIONS = (
     ("💡 Boîte à idées — Gérer le serveur",
      "`/idees config` : choisir le salon et le forum, ou désactiver. "
      "Les idées écrites dans le salon sont publiées anonymement dans le forum."),
+    ("📁 Salons — Gérer les salons",
+     "`/salon config` : créer pas à pas un salon textuel ou vocal nommé « emoji︱nom » et choisir qui peut le voir et y écrire."),
     ("❓ Aide", "`/fami help` *(Administrateur)* : afficher ce message dans le salon."),
 )
 
