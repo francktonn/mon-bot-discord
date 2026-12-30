@@ -2963,24 +2963,19 @@ async def create_channel(interaction: discord.Interaction, data: dict):
 
 
 def channel_type_view(data: dict) -> WizardView:
-    """Étape 1 : le type de salon. Chaque bouton ouvre le formulaire emoji + nom."""
+    """Étape 1 : le type de salon. Chaque bouton ouvre le formulaire du nom."""
     view = WizardView()
 
     def add_type(label: str, voice: bool):
         async def chosen(interaction: discord.Interaction):
-            fields = [
-                discord.ui.TextInput(label="Emoji", placeholder="💬", max_length=16),
-                discord.ui.TextInput(label="Nom du salon", placeholder="général", max_length=80),
-            ]
+            fields = [discord.ui.TextInput(label="Nom du salon", placeholder="général", max_length=80)]
 
-            async def submitted(i: discord.Interaction, icon: str, nom: str):
-                if not emoji.is_emoji(icon) or not nom:
-                    await show_step(
-                        i, "⚠️ Il faut un seul emoji classique (pas un emoji du serveur) et un nom. "
-                        "Choisis le type pour réessayer.", channel_type_view(data))
+            async def submitted(i: discord.Interaction, nom: str):
+                if not nom:
+                    await show_step(i, "⚠️ Il faut un nom. Choisis le type pour réessayer.", channel_type_view(data))
                     return
-                data.update(voice=voice, name=f"{icon}{CHANNEL_SEPARATOR}{nom}")
-                await channel_category_step(i, data)
+                data["voice"] = voice
+                await channel_emoji_step(i, data, nom)
             await interaction.response.send_modal(WizardModal("Nouveau salon", fields, submitted))
         add_button(view, label, chosen)
 
@@ -2989,8 +2984,44 @@ def channel_type_view(data: dict) -> WizardView:
     return view
 
 
+async def channel_emoji_step(interaction: discord.Interaction, data: dict, nom: str):
+    """Étape 3 : l'emoji, choisi avec le sélecteur de réactions de Discord.
+    Un message privé n'accepte pas de réactions : on en poste un temporaire dans le salon."""
+    await interaction.response.defer()
+    try:
+        prompt = await interaction.channel.send(
+            f"{interaction.user.mention}, **réagis à ce message** avec l'emoji du salon « {nom} ».",
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[interaction.user]),
+        )
+    except discord.HTTPException:
+        await interaction.edit_original_response(
+            content="⚠️ Je ne peux pas écrire ici. Relance `/salon config` dans un salon où j'ai accès.", view=None)
+        return
+    await interaction.edit_original_response(
+        content=f"Choisis l'emoji en réagissant ici : {prompt.jump_url} (emojis classiques uniquement).", view=None)
+
+    def check(payload: discord.RawReactionActionEvent) -> bool:
+        # Les emojis du serveur sont ignorés : ils ne marchent pas dans un nom de salon.
+        return (payload.message_id == prompt.id and payload.user_id == interaction.user.id
+                and payload.emoji.is_unicode_emoji())
+
+    try:
+        payload = await bot.wait_for("raw_reaction_add", check=check, timeout=120)
+    except asyncio.TimeoutError:
+        await interaction.edit_original_response(
+            content="⏱️ Pas de réaction reçue. Choisis le type pour recommencer.", view=channel_type_view({}))
+        return
+    finally:
+        try:
+            await prompt.delete()
+        except discord.HTTPException:
+            pass
+    data["name"] = f"{payload.emoji.name}{CHANNEL_SEPARATOR}{nom}"
+    await channel_category_step(interaction, data)
+
+
 async def channel_category_step(interaction: discord.Interaction, data: dict):
-    """Étape 3 : la catégorie."""
+    """Étape 4 : la catégorie."""
     view = WizardView()
 
     async def pick(i: discord.Interaction, category):
@@ -3001,7 +3032,7 @@ async def channel_category_step(interaction: discord.Interaction, data: dict):
     async def none(i: discord.Interaction):
         await pick(i, None)
     add_button(view, "Sans catégorie", none)
-    await show_step(interaction, f"**{data['name']}** : dans quelle catégorie ?", view)
+    await interaction.edit_original_response(content=f"**{data['name']}** : dans quelle catégorie ?", view=view)
 
 
 def members_view(data: dict, key: str, placeholder: str, skip_label: str, next_step) -> WizardView:
@@ -3024,14 +3055,14 @@ def members_view(data: dict, key: str, placeholder: str, skip_label: str, next_s
 
 
 async def channel_viewers_step(interaction: discord.Interaction, data: dict):
-    """Étape 4 : qui peut voir."""
+    """Étape 5 : qui peut voir."""
     skip_label = "Comme la catégorie" if data["category"] else "Tout le monde"
     view = members_view(data, "viewers", "Membres et/ou rôles", skip_label, channel_writers_step)
     await show_step(interaction, f"**{data['name']}** : qui peut **voir** le salon ?", view)
 
 
 async def channel_writers_step(interaction: discord.Interaction, data: dict):
-    """Étape 5 : qui peut écrire (ou parler)."""
+    """Étape 6 : qui peut écrire (ou parler)."""
     verb = "parler" if data["voice"] else "écrire"
     view = members_view(data, "writers", "Membres et/ou rôles", "Pas de restriction", channel_confirm_step)
     await show_step(interaction, f"**{data['name']}** : qui peut **{verb}** ?", view)
